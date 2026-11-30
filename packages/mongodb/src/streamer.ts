@@ -282,6 +282,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
         startIndex = Math.max(0, chunks.length + startIndex);
       }
 
+      let cleanupReader: (() => void) | undefined;
       return new ReadableStream<Uint8Array>({
         async start(controller) {
           // Track chunks we've already delivered to prevent duplicates
@@ -359,6 +360,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
             emitter.off(`chunk:${name}`, chunkHandler);
             emitter.off(`close:${name}`, closeHandler);
           };
+          cleanupReader = cleanup;
 
           // Subscribe to events FIRST (before loading from storage)
           emitter.on(`chunk:${name}`, chunkHandler);
@@ -422,9 +424,9 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
         },
 
         cancel() {
-          // Clean up listeners when stream is cancelled
-          emitter.removeAllListeners(`chunk:${name}`);
-          emitter.removeAllListeners(`close:${name}`);
+          // Remove only this reader's listeners: other readers of the same
+          // stream share the emitter.
+          cleanupReader?.();
         },
       });
     },

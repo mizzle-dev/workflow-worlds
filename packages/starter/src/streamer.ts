@@ -205,6 +205,7 @@ export function createStreamer(_config: StreamerConfig = {}): Streamer {
         requestedStartIndex < 0
           ? Math.max(0, dataChunks(name).chunks.length + requestedStartIndex)
           : requestedStartIndex;
+      let cleanupReader: (() => void) | undefined;
       return new ReadableStream<Uint8Array>({
         start(controller) {
           // Track chunks we've already delivered to prevent duplicates
@@ -254,6 +255,7 @@ export function createStreamer(_config: StreamerConfig = {}): Streamer {
             emitter.off(`chunk:${name}`, chunkHandler);
             emitter.off(`close:${name}`, closeHandler);
           };
+          cleanupReader = cleanup;
 
           // Subscribe to events FIRST (before loading from storage)
           // This ensures we don't miss chunks that arrive during loading
@@ -315,9 +317,9 @@ export function createStreamer(_config: StreamerConfig = {}): Streamer {
         },
 
         cancel() {
-          // Clean up listeners when stream is cancelled
-          emitter.removeAllListeners(`chunk:${name}`);
-          emitter.removeAllListeners(`close:${name}`);
+          // Remove only this reader's listeners: other readers of the same
+          // stream share the emitter.
+          cleanupReader?.();
         },
       });
     },

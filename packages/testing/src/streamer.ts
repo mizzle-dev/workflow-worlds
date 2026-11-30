@@ -275,5 +275,26 @@ export function streamerTests(options: StreamerTestOptions) {
         expect(parsed).toEqual(jsonData);
       });
     });
+
+    describe('concurrent readers', () => {
+      test('cancelling one reader leaves the other readers of the stream subscribed', async () => {
+        const id = `${Date.now()}-cancel`;
+        const streamName = `test-stream-cancel-${id}`;
+        const runId = `wrun_test-${id}`;
+
+        const cancelled = await streamer.streams.get(runId, streamName);
+        const kept = await streamer.streams.get(runId, streamName);
+        const readPromise = readAllChunks(kept);
+        await cancelled.cancel();
+
+        await streamer.streams.write(runId, streamName, new TextEncoder().encode('still delivered'));
+        await streamer.streams.close(runId, streamName);
+
+        const chunks = await readPromise;
+        expect(new TextDecoder().decode(new Uint8Array(chunks.flatMap((c) => Array.from(c))))).toBe(
+          'still delivered'
+        );
+      }, 10_000);
+    });
   });
 }
