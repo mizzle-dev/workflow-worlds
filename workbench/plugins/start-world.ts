@@ -33,7 +33,8 @@ export default defineNitroPlugin(async () => {
     debug(`Starting World: ${targetWorld}...`);
     try {
       const { getWorld } = await import('workflow/runtime');
-      const world = getWorld();
+      // getWorld() resolves to the World in Workflow 5.
+      const world = await getWorld();
       if (world.start) {
         await world.start();
         debug(`World ${targetWorld} started successfully`);
