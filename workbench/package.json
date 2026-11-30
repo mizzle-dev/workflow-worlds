@@ -14,10 +14,10 @@
     "bench": "bash scripts/run-bench.sh"
   },
   "dependencies": {
-    "workflow": "5.2.2"
+    "workflow": "5.8.1"
   },
   "devDependencies": {
-    "@workflow/world-postgres": "5.0.4",
+    "@workflow/world-postgres": "5.5.1",
     "@workflow-worlds/turso": "workspace:*",
     "@workflow-worlds/mongodb": "workspace:*",
     "@workflow-worlds/redis": "workspace:*",

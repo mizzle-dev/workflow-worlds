@@ -7,7 +7,8 @@ Custom World implementations for the [Workflow DevKit](https://github.com/vercel
 This repository targets the Workflow 5 world contract (`@workflow/world@5.x`, `workflow@5.x`).
 
 - Event IDs are positions in their run's log (`evnt_` + a zero-padded, 1-based slot), allocated by the write that appends the event.
-- Worlds declare their protocol version with `mintedSpecVersion()` from `@workflow/world`.
+- Worlds declare their protocol version with `mintedSpecVersion()` from `@workflow/world`. They create spec 8 runs: none implements the in-band writer fence that spec 9 runs need, so `WORKFLOW_SPEC_VERSION=9` is ignored with a warning.
+- None declares a `queueAuthMode`, so the runtime does not authenticate deliveries to the flow route and logs a warning saying so. Protect `/.well-known/workflow/v1/flow` at the network edge.
 - Streams live under `world.streams.*`, with the run ID first.
 - Runs created by a 4.x World cannot be replayed by these versions. Drain in-flight runs on the old version before upgrading a World that serves every run from one deployment.
 - Turso requires running migrations before use and after upgrades (`pnpm exec workflow-turso-setup`).

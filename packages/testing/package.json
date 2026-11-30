@@ -29,8 +29,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@workflow/errors": "5.0.4",
-    "@workflow/world": "5.0.4"
+    "@workflow/errors": "5.2.1",
+    "@workflow/world": "5.4.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
