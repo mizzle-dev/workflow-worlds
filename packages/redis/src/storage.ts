@@ -626,17 +626,26 @@ export async function createStorage(options: {
             );
           }
         }
+        // The changes apply to the stored value the guard below compares
+        // against, not to `currentRun`, which was read earlier: another
+        // writer may have committed in between, and its keys would be lost.
+        const previous = await redis.hget(runKey, 'attributes');
+        const stored =
+          (previous === null
+            ? undefined
+            : deserializeFromRedis<{ attributes?: Record<string, string> }>({
+                attributes: previous,
+              })?.attributes) ?? {};
         validateAttributeChanges(changes, {
-          existingKeys: Object.keys(currentRun.attributes ?? {}),
+          existingKeys: Object.keys(stored),
           allowReservedAttributes: allowReservedAttributes === true,
         });
-        const attributes = applyAttributeChanges(currentRun.attributes ?? {}, changes);
+        const attributes = applyAttributeChanges(stored, changes);
         if (Object.keys(attributes).length > ATTRIBUTE_MAX_PER_RUN) {
           throw new AttributeValidationError(
             `Run attribute count would exceed limit ${ATTRIBUTE_MAX_PER_RUN}`
           );
         }
-        const previous = await redis.hget(runKey, 'attributes');
         const event = await commitOrRetry(
           runId,
           {

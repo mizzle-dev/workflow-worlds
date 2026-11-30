@@ -7,6 +7,7 @@
  * - a write with a stale `eventCount` is bumped, and reports what it skipped
  * - a lazy `step_started` creates its step exactly once
  * - lookups are scoped to a run
+ * - concurrent attribute writes do not lose each other's keys
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
@@ -315,6 +316,29 @@ export function slotIdentityTests(options: SlotIdentityTestOptions) {
           expect(EntityConflictError.is(outcome.reason)).toBe(true);
         }
       }
+      expectDense(await listAllEvents(storage, run.runId));
+    });
+
+    test('concurrent attr_set writes of disjoint keys all land', async () => {
+      const run = await newRun(storage, 'slot-attributes');
+      const keys = Array.from({ length: 12 }, (_, index) => `key${index}`);
+      // Staggered rather than simultaneous, so writes commit while others are
+      // between reading the run and committing.
+      await Promise.all(
+        keys.map(async (key, index) => {
+          await new Promise((resolve) => setTimeout(resolve, index));
+          await storage.events.create(run.runId, {
+            eventType: 'attr_set',
+            specVersion: SPEC_VERSION_CURRENT,
+            correlationId: `attr-${index}`,
+            eventData: { changes: [{ key, value: String(index) }], writer: { type: 'workflow' } },
+          });
+        })
+      );
+      const stored = await storage.runs.get(run.runId);
+      expect(stored.attributes).toEqual(
+        Object.fromEntries(keys.map((key, index) => [key, String(index)]))
+      );
       expectDense(await listAllEvents(storage, run.runId));
     });
 
