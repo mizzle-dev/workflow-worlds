@@ -182,6 +182,16 @@ jobs:
         working-directory: .upstream
         run: CI=true bash scripts/resolve-symlinks.sh workbench/${{ env.APP_NAME }}
 
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          path: .worlds
+          sparse-checkout: scripts
+
+      - name: Start the World in the workbench
+        working-directory: .upstream
+        run: bash ../.worlds/scripts/e2e-start-world.sh workbench/${{ env.APP_NAME }}
+
       - name: Run E2E tests
         working-directory: .upstream
         env:
@@ -280,6 +290,16 @@ jobs:
       - name: Resolve symlinks
         working-directory: .upstream
         run: CI=true bash scripts/resolve-symlinks.sh workbench/${{ env.APP_NAME }}
+
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          path: .worlds
+          sparse-checkout: scripts
+
+      - name: Start the World in the workbench
+        working-directory: .upstream
+        run: bash ../.worlds/scripts/e2e-start-world.sh workbench/${{ env.APP_NAME }}
 
       - name: Run E2E tests
         working-directory: .upstream
@@ -380,6 +400,16 @@ jobs:
       - name: Resolve symlinks
         working-directory: .upstream
         run: CI=true bash scripts/resolve-symlinks.sh workbench/${{ env.APP_NAME }}
+
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          path: .worlds
+          sparse-checkout: scripts
+
+      - name: Start the World in the workbench
+        working-directory: .upstream
+        run: bash ../.worlds/scripts/e2e-start-world.sh workbench/${{ env.APP_NAME }}
 
       - name: Run E2E tests
         working-directory: .upstream
