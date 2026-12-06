@@ -100,6 +100,9 @@ interface EventDocument extends Document {
 /** Thrown when the position an insert computed was taken first. */
 class SlotTaken extends Error {}
 
+/** Thrown when a run ended between the read that admitted a write and its commit. */
+class RunEnded extends Error {}
+
 function isMongoBinaryLike(value: unknown): value is { _bsontype: string; value: () => Buffer } {
   return (
     typeof value === 'object' &&
@@ -149,20 +152,23 @@ function toUint8Array(bytes: Uint8Array): Uint8Array {
  * Binary back into bytes. `Uint8Array` values (serialized payloads) are
  * stored as Binary.
  */
-function cleanMongoDoc<T>(doc: T): T {
+function cleanMongoDoc<T>(doc: T, topLevel = true): T {
   if (doc === null || doc === undefined) return doc;
   if (typeof doc !== 'object') return doc;
   if (ArrayBuffer.isView(doc)) return doc;
   if (isMongoBinaryLike(doc)) return toUint8Array(doc.value()) as T;
-  if (Array.isArray(doc)) return doc.map(cleanMongoDoc) as T;
+  if (Array.isArray(doc)) return doc.map((item) => cleanMongoDoc(item, false)) as T;
   if (doc instanceof Date) return doc;
 
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(doc as object)) {
-    if (key === '_id' || key === 'attributesVersion') continue;
+    if (key === '_id') continue;
+    // Bookkeeping fields live on the stored document only. Nested maps such as
+    // `attributes` hold user keys and must keep every one of them.
+    if (topLevel && (key === 'attributesVersion' || key === 'entityWrites')) continue;
     result[key] =
       typeof value === 'object' && value !== null && !(value instanceof Date)
-        ? cleanMongoDoc(value)
+        ? cleanMongoDoc(value, false)
         : value;
   }
   return result as T;
@@ -404,6 +410,34 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
   }
 
   /**
+   * Refuses a run-scoped write once its run has ended, so nothing a run owns
+   * lands after the terminal transition that sweeps its hooks and waits.
+   * Call it inside `commitWith`, after the write. In a transaction the guarded
+   * update on the run write-conflicts with that transition. Without one, the
+   * transition writes the run before it sweeps, so a write this re-read finds
+   * the run alive for gets swept, and one it finds ended is undone here.
+   */
+  async function ensureRunAlive(
+    runId: string,
+    session: ClientSession | undefined,
+    undo: () => Promise<unknown>
+  ): Promise<void> {
+    if (session) {
+      const { matchedCount } = await runsCollection.updateOne(
+        { runId, status: { $nin: TERMINAL_RUN } },
+        { $inc: { entityWrites: 1 } },
+        { session }
+      );
+      if (matchedCount === 0) throw new RunEnded();
+      return;
+    }
+    const run = await runsCollection.findOne({ runId }, { projection: { status: 1 } });
+    if (run && !isTerminalWorkflowRunStatus(run.status)) return;
+    await undo();
+    throw new RunEnded();
+  }
+
+  /**
    * The report half of bump-and-report: the events occupying the positions
    * between the one the writer expected (`eventCount + 1`) and the one its
    * write landed on. A position is only written once the one below it is
@@ -526,6 +560,21 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
   }
 
   async function createEvent(
+    runId: string | null,
+    data: AnyEventRequest,
+    params?: CreateEventParams
+  ): Promise<EventResult> {
+    try {
+      return await applyEvent(runId, data, params);
+    } catch (error) {
+      if (!(error instanceof RunEnded)) throw error;
+      // Replayed against the ended run, the write is refused the way the
+      // read that admitted it would have refused it.
+      return applyEvent(runId, data, params);
+    }
+  }
+
+  async function applyEvent(
     runId: string | null,
     data: AnyEventRequest,
     params?: CreateEventParams
@@ -839,6 +888,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         try {
           const { events } = await commitWith(runId, async (session) => {
             await stepsCollection.insertOne(stripUndefined(step) as StepDocument, { session });
+            await ensureRunAlive(runId, session, () => stepsCollection.deleteOne({ runId, stepId }));
             return { value: undefined, events: [body] };
           });
           return finish(events[0], { step: filterStep(step, entityRD) });
@@ -905,6 +955,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           try {
             const { events } = await commitWith(runId, async (session) => {
               await stepsCollection.insertOne(stripUndefined(step) as StepDocument, { session });
+              await ensureRunAlive(runId, session, () => stepsCollection.deleteOne({ runId, stepId }));
               return {
                 value: undefined,
                 events: [
@@ -947,6 +998,14 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
             ],
             { returnDocument: 'after', session }
           );
+          if (updated) {
+            await ensureRunAlive(runId, session, () =>
+              stepsCollection.replaceOne(
+                { runId, stepId, status: 'running', attempt: updated.attempt },
+                stripUndefined(existing!) as StepDocument
+              )
+            );
+          }
           return {
             value: updated ? (cleanMongoDoc(updated) as Step) : null,
             events: updated ? [startedBody] : [],
@@ -1040,6 +1099,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         try {
           const { events } = await commitWith(runId, async (session) => {
             await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
+            await ensureRunAlive(runId, session, () => hooksCollection.deleteOne({ hookId, runId }));
             return { value: undefined, events: [body] };
           });
           return finish(events[0], { hook: filterHook(hook, entityRD) });
@@ -1097,6 +1157,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         try {
           const { events } = await commitWith(runId, async (session) => {
             await waitsCollection.insertOne(stripUndefined(wait) as WaitDocument, { session });
+            await ensureRunAlive(runId, session, () => waitsCollection.deleteOne({ runId, waitId }));
             return { value: undefined, events: [body] };
           });
           return finish(events[0], { wait });

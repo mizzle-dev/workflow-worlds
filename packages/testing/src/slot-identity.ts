@@ -326,6 +326,25 @@ export function slotIdentityTests(options: SlotIdentityTestOptions) {
       expectDense(await listAllEvents(storage, run.runId));
     });
 
+    test('keeps attribute keys that match internal field names', async () => {
+      const run = await newRun(storage, 'slot-attribute-names');
+      const changes = ['entityWrites', 'attributesVersion', 'other'].map((key) => ({
+        key,
+        value: key,
+      }));
+      await storage.events.create(run.runId, {
+        eventType: 'attr_set',
+        specVersion: SPEC_VERSION_CURRENT,
+        correlationId: 'attr-names',
+        eventData: { changes, writer: { type: 'workflow' } },
+      });
+      expect((await storage.runs.get(run.runId)).attributes).toEqual({
+        entityWrites: 'entityWrites',
+        attributesVersion: 'attributesVersion',
+        other: 'other',
+      });
+    });
+
     test('concurrent attr_set writes of disjoint keys all land', async () => {
       const run = await newRun(storage, 'slot-attributes');
       const keys = Array.from({ length: 12 }, (_, index) => `key${index}`);
@@ -446,6 +465,69 @@ export function slotIdentityTests(options: SlotIdentityTestOptions) {
           eventData: { payload: { n: 2 } },
         })
       ).rejects.toSatisfy(HookNotFoundError.is);
+    });
+
+    test('a hook created while its run is cancelled never outlives the run', async () => {
+      const stamp = Date.now();
+      // Rounds of a few concurrent pairs each: a wider fan-out saturates the
+      // client's connection pool and serializes the pairs it means to race.
+      const rounds = Array.from({ length: 5 }, (_, round) =>
+        Array.from({ length: 20 }, (_, index) => `${stamp}-${round}-${index}`)
+      );
+      const raced: { runId: string; id: string }[] = [];
+      for (const ids of rounds) {
+        const runs = await Promise.all(
+          ids.map(async (id) => {
+            const run = await newRun(storage, 'slot-hook-cancel-race');
+            await storage.events.create(run.runId, {
+              eventType: 'run_started',
+              specVersion: SPEC_VERSION_CURRENT,
+            });
+            return { runId: run.runId, id };
+          })
+        );
+        // The cancel starts a tick behind the hook creation, so it commits
+        // while the creation is between reading the run and writing the hook.
+        const outcomes = await Promise.all(
+          runs.map(async ({ runId, id }) => {
+            const [created] = await Promise.allSettled([
+              createHook(storage, runId, { hookId: `whook_race-${id}`, token: `race-${id}` }),
+              new Promise((resolve) => setTimeout(resolve, 0)).then(() =>
+                storage.events.create(runId, {
+                  eventType: 'run_cancelled',
+                  specVersion: SPEC_VERSION_CURRENT,
+                })
+              ),
+            ]);
+            return created;
+          })
+        );
+        for (const outcome of outcomes) {
+          if (outcome.status === 'rejected') {
+            expect(EntityConflictError.is(outcome.reason)).toBe(true);
+          } else {
+            expect(outcome.value.event?.eventType).toBe('hook_created');
+          }
+        }
+        raced.push(...runs);
+      }
+
+      for (const { runId, id } of raced) {
+        expect((await storage.runs.get(runId)).status).toBe('cancelled');
+        expect((await storage.hooks.list({ runId })).data).toEqual([]);
+        await expect(storage.hooks.getByToken(`race-${id}`)).rejects.toSatisfy(
+          HookNotFoundError.is
+        );
+      }
+
+      const reuser = await newRun(storage, 'slot-hook-cancel-reuse');
+      for (const { id } of raced) {
+        const reused = await createHook(storage, reuser.runId, {
+          hookId: `whook_reuse-${id}`,
+          token: `race-${id}`,
+        });
+        expect(reused.event?.eventType).toBe('hook_created');
+      }
     });
   });
 }
