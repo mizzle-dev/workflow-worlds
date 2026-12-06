@@ -50,13 +50,15 @@ await world.start();
 ### Storage (`storage.ts`)
 - **Runs**: Redis Hash + Sorted Sets for indexing
 - **Steps**: Hash with composite key `{prefix}:steps:{runId}:{stepId}`
-- **Events**: Sorted Set with ULID scores for ordering
-- **Hooks**: Hash with token lookup, auto-cleanup on terminal status
+- **Events**: Hash per run keyed by event ID, plus a Sorted Set scored by position (`ev:*` keys). Event IDs are `slotToEventId(position)`, and the position comes from `INCR` on `ev:seq:{runId}`.
+- **Commits**: every `events.create()` ends in one Lua script (`src/commit.ts`) that checks guards, applies the entity writes and appends the event atomically. If a guard fails, nothing is written and the caller re-reads and decides again.
+- **Hooks and waits**: Hashes indexed by run, deleted when the run reaches a terminal status
 
 ### Queue (`queue.ts`)
-- **BullMQ** with two fixed queues: `__wkf_workflow` and `__wkf_step`
+- **BullMQ** with one queue, `__wkf_workflow`. Workflow runs and step dispatches share it.
 - **Native deduplication** via `deduplication: { id, ttl }`
-- HTTP callbacks to `/.well-known/workflow/v1/{flow,step}`
+- HTTP callbacks to `/.well-known/workflow/v1/flow` only. The flow route tells runs and steps apart by the payload.
+- `delaySeconds` is honored. After `moveToDelayed` the worker throws `DelayedError`, as BullMQ requires.
 - Exponential backoff retries
 
 ### Streamer (`streamer.ts`)
@@ -69,22 +71,30 @@ await world.start();
 ### Redis Key Structure
 ```
 {prefix}:runs:{runId}              # Hash - run document
-{prefix}:runs:idx:all              # ZSet - all runs by ULID score
+{prefix}:runs:idx:all              # ZSet - all runs
 {prefix}:runs:idx:status:{status}  # ZSet - runs by status
-{prefix}:runs:idx:workflow:{name}  # ZSet - runs by workflow name
+{prefix}:runs:idx:workflow:{name}  # ZSet - runs by workflow
 
 {prefix}:steps:{runId}:{stepId}    # Hash - step document
 {prefix}:steps:idx:run:{runId}     # ZSet - steps by run
 
-{prefix}:events:{runId}            # ZSet - events (JSON as member, ULID as score)
+{prefix}:ev:{runId}                # Hash - event ID to event JSON
+{prefix}:ev:idx:{runId}            # ZSet - event IDs scored by position
+{prefix}:ev:seq:{runId}            # String - last position used (INCR)
+{prefix}:ev:corr:{runId}:{corrId}  # ZSet - event IDs for one correlation ID
+{prefix}:events:{runId}            # ZSet - events written by 0.2.x (read only)
 
 {prefix}:hooks:{hookId}            # Hash - hook document
-{prefix}:hooks:token:{token}       # String - token → hookId mapping
+{prefix}:hooks:token:{token}       # String - token to hookId mapping
 {prefix}:hooks:idx:run:{runId}     # Set - hooks by run
+
+{prefix}:waits:{runId}:{waitId}    # Hash - wait document
+{prefix}:waits:idx:run:{runId}     # Set - waits by run
 
 {prefix}:stream:{name}             # Stream - output chunks
 {prefix}:stream:{name}:closed      # String - stream closed flag
 {prefix}:stream:channel:{name}     # Pub/Sub channel
+{prefix}:stream:runs:{runId}       # Set - stream names for a run
 ```
 
 ### BullMQ Native Deduplication
@@ -98,22 +108,22 @@ jobOptions.deduplication = {
 
 ## Test Suite
 
-All 5 tests must pass:
-- **addition**: Basic workflow execution
-- **idempotency**: 110 steps, state reconstruction
-- **hooks**: Hook/resume mechanism
-- **errors**: RetryableError, FatalError handling
-- **nullByte**: Binary data in step results
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`. `inBandFence` and `queueAuth` skip because this World does not declare them. Every other test must pass.
+
+## Supported Servers
+
+**Redis Cluster and Dragonfly are not supported.** Each event is written by one Lua script that reads and writes keys it does not declare in `KEYS`. Redis Cluster cannot route such a script, and Dragonfly refuses it unless it runs with `--default_lua_flags=allow-undeclared-keys`.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
 | `src/index.ts` | Entry point, lazy initialization, client caching |
-| `src/storage.ts` | Runs, steps, events, hooks using Redis Hash/ZSet |
+| `src/storage.ts` | Runs, steps, events, hooks and waits using Redis Hash/ZSet/Set |
+| `src/commit.ts` | Lua script that commits guarded entity writes and the event together |
 | `src/queue.ts` | BullMQ integration with native deduplication |
 | `src/streamer.ts` | Redis Streams + Pub/Sub for output |
-| `src/utils.ts` | Serialization helpers, ULID scoring |
+| `src/utils.ts` | Serialization helpers, ULID scoring for run indexes |
 | `test/spec.test.ts` | Test suite with Redis container |
 
 ## Common Issues

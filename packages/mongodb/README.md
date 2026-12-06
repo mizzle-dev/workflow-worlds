@@ -9,7 +9,7 @@ A complete MongoDB-backed World implementation for the Workflow DevKit.
 ## Features
 
 - **Storage**: Uses MongoDB collections for runs, steps, events, and hooks
-- **Workflow 4.1 Contract**: Event-sourced transitions with legacy-run compatibility
+- **Workflow 5 Contract**: Event-sourced transitions with positional event IDs
 - **Queue**: Production-ready with persistent messages, exponential backoff, graceful shutdown
 - **Streaming**: Real-time output via MongoDB change streams (with fallback to polling)
 - **Production-ready**: Proper indexing, error handling, connection pooling, and lock management
@@ -230,6 +230,11 @@ const world = createWorld(config);
 await world.getDeploymentId();
 ```
 
+## Upgrade Notes (0.3.0, Workflow 5)
+
+- No manual migration script is required. On startup the World drops the old collection-wide unique `eventId` index and creates a unique `(runId, eventId)` index.
+- Runs created by 0.2.x cannot be replayed: their event IDs are ULIDs, and the v5 runtime refuses them. Drain in-flight runs on 0.2.x before you upgrade. Old runs can still be listed, read and cancelled.
+
 ## Upgrade Notes (Workflow 4.1)
 
 - No manual migration script is required for MongoDB.
@@ -252,10 +257,13 @@ changeStream.on('change', (change) => {
 
 ## Error Handling
 
-The implementation uses `WorkflowAPIError` from `@workflow/errors` for consistent HTTP status codes:
+The implementation throws the Workflow 5 error classes from `@workflow/errors`, which the runtime recognizes by class:
 
-- `404` - Resource not found (run, step, hook, event)
-- `409` - Conflict (duplicate hook token)
+- `WorkflowRunNotFoundError` and `HookNotFoundError` - The run or hook does not exist
+- `EntityConflictError` - The entity already exists, or the event would change an entity in a terminal state
+- `RunExpiredError` - `run_started` or `step_started` on a run that already finished
+- `TooEarlyError` - `step_started` before the step's `retryAfter`
+- `WorkflowWorldError` with `status` 400 or 404 - Invalid input, or a missing step, wait or event
 
 ## Production Considerations
 

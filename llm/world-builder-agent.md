@@ -1,5 +1,7 @@
 # World Builder Agent
 
+> **Out of date.** This file describes the Workflow 4.1 World contract. For Workflow 5 (error classes, positional event IDs, `world.streams.*`), follow the root `CLAUDE.md`, `llm/AGENTS.md` and `packages/starter/src/`. Where this file disagrees with them, they are current.
+
 An AI agent specialized in building custom World implementations for the Workflow DevKit.
 
 ## Agent Prompt

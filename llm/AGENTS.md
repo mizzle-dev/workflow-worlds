@@ -59,18 +59,20 @@ Replace in-memory Maps with database operations:
 
 ```
 src/storage.ts
-├── runs: CRUD + lifecycle (cancel, pause, resume)
-├── steps: CRUD with retry tracking
-├── events: append-only log with correlation ID support
-└── hooks: webhook registration with token lookup
+├── events.create(): the only write path. Appends the event and applies
+│   its entity change (run, step, hook, wait) in one atomic write
+├── events: get, list, listByCorrelationId
+├── runs, steps, hooks: read-only views (get, list, getByToken)
+└── waits: stored so a duplicate wait_completed is refused
 ```
 
 Key patterns:
 - Use database transactions where needed
 - Implement cursor-based pagination
 - Handle `resolveData` filtering
-- Clean up hooks on run completion
-- Use `WorkflowAPIError` from `@workflow/errors` with proper status codes (404, 409)
+- Clean up hooks and waits on run completion
+- Event IDs are positions: `slotToEventId(n)` from `@workflow/world`, allocated by the same atomic write that stores the event
+- Throw the v5 error classes from `@workflow/errors` (see Error Handling)
 
 #### 3.2 Queue Implementation
 
@@ -143,7 +145,8 @@ src/queue.ts
 **Reference:** See `packages/mongodb/src/queue.ts` for complete implementation.
 
 Key patterns:
-- Use `@vercel/queue` JsonTransport for serialization
+- Serialize messages as JSON with `Uint8Array` values encoded as `{ __type: 'Uint8Array', data: '<base64>' }`. Copy `stringifyQueueMessage` and `parseQueueMessage` from `packages/starter/src/utils.ts`.
+- Deliver every message to the flow route, `/.well-known/workflow/v1/flow`. There is no separate step queue.
 - **Warning**: Don't use inflight tracking that blocks until processing completes - it deadlocks workflows
 
 #### 3.3 Streamer Implementation
@@ -152,13 +155,18 @@ Replace EventEmitter with distributed pub/sub:
 
 ```
 src/streamer.ts
-├── writeToStream(): Store chunk + notify
-├── closeStream(): Store EOF marker + notify
-└── readFromStream(): Return ReadableStream with real-time updates
+└── streams (run ID first on every method)
+    ├── write(runId, name, chunk): Store chunk + notify
+    ├── close(runId, name): Store EOF marker + notify
+    ├── get(runId, name, startIndex?): ReadableStream with real-time updates
+    ├── list(runId): Stream names for a run
+    ├── getChunks(runId, name, options?): Page of stored chunks
+    └── getInfo(runId, name): Index of the last chunk and whether the stream is closed
 ```
 
 Key patterns:
-- Use ULID for chunk ordering
+- Use `chnk_` ULIDs for chunk ordering
+- Support negative `startIndex` (counts back from the end)
 - Handle deduplication between historical and real-time
 - Support startIndex for resumption
 
@@ -186,76 +194,75 @@ Create README.md with:
 
 ## Interface Reference
 
-For complete interface documentation, see `docs/02-interface-reference.md`.
-
-### Storage.runs
-
-| Method | Description |
-|--------|-------------|
-| `create(data)` | Create pending run with ULID |
-| `get(id, params?)` | Retrieve run by ID |
-| `update(id, data)` | Update status, output, error |
-| `list(params?)` | List with filters and pagination |
-| `cancel(id)` | Set status to 'cancelled' |
-| `pause(id)` | Set status to 'paused' |
-| `resume(id)` | Set status to 'running' |
-
-### Storage.steps
-
-| Method | Description |
-|--------|-------------|
-| `create(runId, data)` | Create pending step |
-| `get(runId, stepId, params?)` | Retrieve step (runId can be undefined) |
-| `update(runId, stepId, data)` | Update status, output, attempt |
-| `list(params)` | List steps for a run |
+The v5 World interface is `node_modules/@workflow/world/dist/interfaces.d.ts`. The guides in `docs/` describe the 4.1 contract and are out of date here.
 
 ### Storage.events
 
 | Method | Description |
 |--------|-------------|
-| `create(runId, data, params?)` | Create event with ULID |
-| `list(params)` | List events for a run (ascending order) |
-| `listByCorrelationId(params)` | List events by correlation ID |
+| `create(runId, data, params?)` | The only write. Appends the event at the next position and applies its entity change atomically. `runId` is `null` for `run_created`. |
+| `get(runId, eventId, params?)` | One event |
+| `list(params)` | Events for a run, ascending by position by default |
+| `listByCorrelationId(params)` | Events for one step, hook or wait within a run |
 
-### Storage.hooks
+### Storage.runs, steps, hooks
+
+Read-only. Every change to a run, step or hook arrives as an event through `events.create`.
 
 | Method | Description |
 |--------|-------------|
-| `create(runId, data, params?)` | Create hook with unique token |
-| `get(hookId, params?)` | Get hook by ID |
-| `getByToken(token, params?)` | Get hook by security token |
-| `list(params)` | List hooks (optionally by runId) |
-| `dispose(hookId)` | Delete hook |
+| `runs.get(id, params?)` | One run |
+| `runs.list(params?)` | Runs, filtered by workflow name or one or more statuses |
+| `steps.get(runId, stepId, params?)` | One step, scoped to its run |
+| `steps.list(params)` | Steps for a run |
+| `hooks.get(hookId, params?)` | One hook |
+| `hooks.getByToken(token, params?)` | Hook by token. Throws `HookNotFoundError` when missing. |
+| `hooks.list(params)` | Hooks, optionally for one run |
 
 ### Queue
 
 | Method | Description |
 |--------|-------------|
 | `getDeploymentId()` | Return deployment ID string |
-| `queue(name, message, opts?)` | Enqueue message, return messageId |
+| `queue(name, message, opts?)` | Enqueue message, honor `opts.delaySeconds`, return messageId |
 | `createQueueHandler(prefix, handler)` | Create HTTP request handler |
 
 ### Streamer
 
 | Method | Description |
 |--------|-------------|
-| `writeToStream(name, runId, chunk)` | Write chunk (string or Uint8Array) |
-| `closeStream(name, runId)` | Signal EOF |
-| `readFromStream(name, startIndex?)` | Return ReadableStream |
+| `streams.write(runId, name, chunk)` | Write chunk (string or Uint8Array) |
+| `streams.close(runId, name)` | Signal EOF |
+| `streams.get(runId, name, startIndex?)` | Return ReadableStream |
+| `streams.list(runId)` | Stream names for a run |
+| `streams.getChunks(runId, name, options?)` | Page of stored chunks |
+| `streams.getInfo(runId, name)` | Stream metadata |
 
 ## Error Handling
 
-Use `WorkflowAPIError` from `@workflow/errors` for storage errors:
+Throw the v5 error classes from `@workflow/errors`. The runtime tells them apart with each class's `.is()` check, which matches the error's `name`, so a plain `Error` matches none of them. `WorkflowAPIError` no longer exists.
 
 ```typescript
-import { WorkflowAPIError } from '@workflow/errors';
-
-// 404 for not found
-throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-
-// 409 for conflicts/duplicates
-throw new WorkflowAPIError(`Hook with token ${token} already exists`, { status: 409 });
+import {
+  EntityConflictError,
+  HookNotFoundError,
+  RunExpiredError,
+  TooEarlyError,
+  WorkflowRunNotFoundError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 ```
+
+| Situation | Throw |
+|-----------|-------|
+| The run does not exist | `new WorkflowRunNotFoundError(runId)` |
+| The hook does not exist | `new HookNotFoundError(tokenOrHookId)` |
+| The entity already exists, or the event would change an entity in a terminal state | `new EntityConflictError(message)` |
+| `run_started`, or `step_started`, on a run that already finished | `new RunExpiredError(message, runId, runStatus)` |
+| `step_started` before the step's `retryAfter` | `new TooEarlyError(message, { retryAfter: seconds })` |
+| Any other failure, such as invalid input (400) or a missing step, wait or event (404) | `new WorkflowWorldError(message, { status })` |
+
+See `packages/starter/src/storage.ts` for each case in context.
 
 Error serialization for workflow failures:
 ```typescript
@@ -271,15 +278,15 @@ interface StructuredError {
 Before considering implementation complete:
 
 ### Storage
-- [ ] All 5 test suites pass
-- [ ] ULID prefixes used correctly (wrun_, step_, evnt_, hook_)
+- [ ] `createTestSuite()` and the `@workflow-worlds/testing` contract tests pass (skips aside)
+- [ ] Run IDs are `wrun_` ULIDs; event IDs are `slotToEventId(position)`
 - [ ] startedAt set only once
 - [ ] completedAt set on terminal status
 - [ ] Hooks cleaned up on run completion
 - [ ] Events returned in ascending order
 - [ ] Pagination uses cursor (not offset)
 - [ ] resolveData filtering implemented
-- [ ] WorkflowAPIError used with proper status codes
+- [ ] v5 error classes from `@workflow/errors` thrown for each case
 
 ### Queue (Production)
 - [ ] Messages persisted to database (survive restarts)
@@ -322,7 +329,7 @@ const mongoUri = config.mongoUrl
 | `WORKFLOW_TARGET_WORLD` | Path to World module | `./dist/index.js` |
 | `WORKFLOW_POSTGRES_URL` | PostgreSQL connection | `postgres://...` |
 | `WORKFLOW_MONGODB_URI` | MongoDB connection | `mongodb://...` |
-| `WORKFLOW_REDIS_URL` | Redis connection | `redis://...` |
+| `WORKFLOW_REDIS_URI` | Redis connection | `redis://...` |
 | `WORKFLOW_MONGODB_CHANGE_STREAMS` | Enable/disable change streams | `true` or `false` |
 | `WORKFLOW_DEBUG` | Enable debug logging to stderr | `1`, `redis-world`, `mongodb-world,turso-world` |
 

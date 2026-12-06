@@ -11,8 +11,8 @@
  *
  * Enable with WORKFLOW_DEBUG environment variable:
  * - WORKFLOW_DEBUG=1 or WORKFLOW_DEBUG=true - enables all debug output
- * - WORKFLOW_DEBUG=starter - enables only starter namespace
- * - WORKFLOW_DEBUG=redis,starter - enables multiple namespaces
+ * - WORKFLOW_DEBUG=starter-world - enables only the starter-world namespace
+ * - WORKFLOW_DEBUG=redis-world,starter-world - enables multiple namespaces
  *
  * Writes to stderr to avoid interfering with CLI stdout JSON parsing.
  */
@@ -47,7 +47,7 @@ function createDebugLogger(namespace: string) {
 
 /**
  * Debug logger for starter-world.
- * Enable with WORKFLOW_DEBUG=starter or WORKFLOW_DEBUG=1
+ * Enable with WORKFLOW_DEBUG=starter-world or WORKFLOW_DEBUG=1
  */
 export const debug = createDebugLogger('starter-world');
 

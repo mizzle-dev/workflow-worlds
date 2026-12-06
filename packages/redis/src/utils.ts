@@ -21,8 +21,8 @@ const CBOR_PREFIX = 'cbor:';
  *
  * Enable with WORKFLOW_DEBUG environment variable:
  * - WORKFLOW_DEBUG=1 or WORKFLOW_DEBUG=true - enables all debug output
- * - WORKFLOW_DEBUG=redis - enables only redis namespace
- * - WORKFLOW_DEBUG=redis,mongodb - enables multiple namespaces
+ * - WORKFLOW_DEBUG=redis-world - enables only the redis-world namespace
+ * - WORKFLOW_DEBUG=redis-world,mongodb-world - enables multiple namespaces
  *
  * Writes to stderr to avoid interfering with CLI stdout JSON parsing.
  */
@@ -57,7 +57,7 @@ function createDebugLogger(namespace: string) {
 
 /**
  * Debug logger for redis-world.
- * Enable with WORKFLOW_DEBUG=redis or WORKFLOW_DEBUG=1
+ * Enable with WORKFLOW_DEBUG=redis-world or WORKFLOW_DEBUG=1
  */
 export const debug = createDebugLogger('redis-world');
 

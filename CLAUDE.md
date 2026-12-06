@@ -81,7 +81,7 @@ Use `structuredClone()`, NOT `JSON.parse(JSON.stringify())`. The core mutates re
 
 ### Event Ordering
 
-Events MUST be returned in ascending order (oldest first) for deterministic replay.
+Events MUST be returned in ascending order (oldest first, by position) for deterministic replay.
 
 ### Timestamp Idempotency
 
@@ -90,19 +90,33 @@ Events MUST be returned in ascending order (oldest first) for deterministic repl
 
 ### Hook Cleanup
 
-Delete all hooks when runs reach terminal status ('completed', 'failed', 'cancelled').
+Delete all hooks and waits when a run reaches a terminal status ('completed', 'failed', 'cancelled').
 
 ### Error Handling
 
-Use `WorkflowAPIError` from `@workflow/errors`:
-```typescript
-import { WorkflowAPIError } from '@workflow/errors';
+Throw the v5 error classes from `@workflow/errors`. The runtime tells them apart with each class's `.is()` check, which matches the error's `name`, so a plain `Error` matches none of them. `WorkflowAPIError` no longer exists.
 
-throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-throw new WorkflowAPIError(`Duplicate token`, { status: 409 });
+```typescript
+import {
+  EntityConflictError,
+  HookNotFoundError,
+  RunExpiredError,
+  TooEarlyError,
+  WorkflowRunNotFoundError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 ```
 
-Plain `Error` results in 500; only `WorkflowAPIError` propagates proper status codes.
+| Situation | Throw |
+|-----------|-------|
+| The run does not exist | `new WorkflowRunNotFoundError(runId)` |
+| The hook does not exist | `new HookNotFoundError(tokenOrHookId)` |
+| The entity already exists, or the event would change an entity in a terminal state | `new EntityConflictError(message)` |
+| `run_started`, or `step_started`, on a run that already finished | `new RunExpiredError(message, runId, runStatus)` |
+| `step_started` before the step's `retryAfter` | `new TooEarlyError(message, { retryAfter: seconds })` |
+| Any other failure, such as invalid input (400) or a missing step, wait or event (404) | `new WorkflowWorldError(message, { status })` |
+
+See `packages/starter/src/storage.ts` for each case in context.
 
 ### Environment Variables
 
@@ -193,20 +207,16 @@ export const debug = createDebugLogger('{your-world}-world');
 
 | File | Purpose |
 |------|---------|
-| `docs/02-interface-reference.md` | Complete API documentation |
-| `docs/04-patterns-and-practices.md` | Critical patterns and gotchas |
-| `docs/05-testing.md` | Test suite details and common errors |
+| `node_modules/@workflow/world/dist/interfaces.d.ts` | The v5 World interface |
+| `docs/0*.md` | Guides written for the 4.1 contract. Where they disagree with this file or the code, the code is current. |
 | `packages/starter/src/storage.ts` | Reference storage implementation |
 | `packages/starter/src/queue.ts` | Reference queue with TTL idempotency |
 | `llm/AGENTS.md` | Detailed agent instructions |
 
 ## Test Suites
 
-5 test suites from `@workflow/world-testing`:
-- **addition** - Basic workflow execution (12s)
-- **idempotency** - State reconstruction with 110 steps (30s)
-- **hooks** - Hook/resume mechanism (15s)
-- **errors** - Retry semantics (30s)
-- **nullByte** - Binary data handling
+`createTestSuite()` from `@workflow/world-testing` runs 11 end-to-end suites: `addition`, `eventIds`, `idempotency`, `inBandFence`, `hooks`, `nullByte`, `queueAuth`, `errors`, `inlineExecution`, `lineage` and `resolveData`. The `inBandFence` and `queueAuth` tests skip unless the World declares those capabilities. None of the Worlds here declares them.
 
-All must pass before implementation is complete.
+`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests` and `streamerTests`. See `packages/starter/test/` for how each is wired.
+
+Every test that is not skipped must pass before an implementation is complete.

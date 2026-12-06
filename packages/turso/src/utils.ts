@@ -14,8 +14,8 @@ import { monotonicFactory } from 'ulid';
  *
  * Enable with WORKFLOW_DEBUG environment variable:
  * - WORKFLOW_DEBUG=1 or WORKFLOW_DEBUG=true - enables all debug output
- * - WORKFLOW_DEBUG=turso - enables only turso namespace
- * - WORKFLOW_DEBUG=redis,turso - enables multiple namespaces
+ * - WORKFLOW_DEBUG=turso-world - enables only the turso-world namespace
+ * - WORKFLOW_DEBUG=redis-world,turso-world - enables multiple namespaces
  *
  * Writes to stderr to avoid interfering with CLI stdout JSON parsing.
  */
@@ -50,7 +50,7 @@ function createDebugLogger(namespace: string) {
 
 /**
  * Debug logger for turso-world.
- * Enable with WORKFLOW_DEBUG=turso or WORKFLOW_DEBUG=1
+ * Enable with WORKFLOW_DEBUG=turso-world or WORKFLOW_DEBUG=1
  */
 export const debug = createDebugLogger('turso-world');
 

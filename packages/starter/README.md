@@ -9,7 +9,7 @@ A complete in-memory [World](https://github.com/vercel/workflow) implementation 
 ## Features
 
 - **In-Memory Storage** - Runs, steps, events, and hooks stored in Maps
-- **Workflow 4.1 Contract** - Event-sourced transitions via `storage.events.create(...)`
+- **Workflow 5 Contract** - Event-sourced transitions via `storage.events.create(...)`
 - **Legacy Run Compatibility** - Safe handling for pre-event-sourced runs
 - **setTimeout Queue** - Simple queue processing via HTTP callbacks
 - **In-Memory Streamer** - Real-time output streaming with event emitters
@@ -24,11 +24,12 @@ npm install @workflow-worlds/starter
 pnpm add @workflow-worlds/starter
 ```
 
-## Workflow 4.1 Notes
+## Workflow 5 Notes
 
 - New writes should be implemented in `storage.events.create(...)`.
 - `storage.runs`, `storage.steps`, and `storage.hooks` should primarily provide read/list access for runtime use.
-- For streamer parity with production worlds, implement `listStreamsByRunId(runId)` in your backend adaptation.
+- Event IDs are positions: `slotToEventId(n)` from `@workflow/world`. Allocate the position in the same atomic write that stores the event.
+- Streams live under `world.streams.*`, with the run ID first. Implement `streams.list(runId)` in your backend adaptation.
 - Keep legacy-run behavior explicitly tested if you support upgrades from older data.
 
 ## Quick Start
@@ -171,11 +172,13 @@ await world.start();     // Now processed
 
 ### ID Generation
 
-Uses monotonic ULIDs with prefixes for all entities:
+Run IDs are monotonic ULIDs with a prefix. Step, hook and wait IDs are the `correlationId` the runtime sends on the event. Event IDs are positions in the run's log, not ULIDs:
 
 ```typescript
+import { slotToEventId } from '@workflow/world';
+
 const runId = `wrun_${generateUlid()}`;
-const stepId = `step_${generateUlid()}`;
+const eventId = slotToEventId(1); // the run's first event
 ```
 
 ## License
