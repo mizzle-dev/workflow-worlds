@@ -12,8 +12,9 @@ This repository targets the Workflow 5 world contract (`@workflow/world@5.x`, `w
 - Streams live under `world.streams.*`, with the run ID first.
 - Runs created by a 4.x World cannot be replayed by these versions. Drain in-flight runs on the old version before upgrading a World that serves every run from one deployment.
 - Turso requires running migrations before use and after upgrades (`pnpm exec workflow-turso-setup`).
+- The Redis World runs a Lua script that reads and writes keys it does not declare in `KEYS`. Redis Cluster and Dragonfly (unless started with `--default_lua_flags=allow-undeclared-keys`) are not supported.
 
-See the upstream [Upgrading a World to v5](https://workflow.dev/worlds/upgrading-to-v5) guide. The guides in [docs/](./docs/) were written for Workflow 4.1; where they disagree with it, the upstream guide is current.
+See the upstream [Upgrading a World to v5](https://workflow-sdk.dev/worlds/upgrading-to-v5) guide. The guides in [docs/](./docs/) were written for Workflow 4.1; where they disagree with it, the upstream guide is current.
 
 ## What is a World?
 

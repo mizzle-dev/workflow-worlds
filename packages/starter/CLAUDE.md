@@ -14,7 +14,8 @@ Replace each file incrementally, testing after each:
 ### 1. storage.ts (largest)
 - Replace Maps with your database (MongoDB, PostgreSQL, etc.)
 - Keep deep cloning pattern for in-memory caches
-- Maintain ULID prefixes (wrun_, step_, evnt_, hook_)
+- Run IDs are `wrun_` plus a monotonic ULID. Step, hook and wait IDs are the `correlationId` the runtime sends on the event.
+- Event IDs are positions, not ULIDs: `slotToEventId(n)` from `@workflow/world`. Allocate the position in the same atomic write that stores the event.
 
 ### 2. queue.ts
 - Replace setTimeout with your queue (BullMQ, Agenda, SQS)
@@ -23,15 +24,11 @@ Replace each file incrementally, testing after each:
 
 ### 3. streamer.ts
 - Replace EventEmitter with pub/sub (Redis, Kafka, etc.)
-- Maintain chunk ordering with ULIDs
+- Implement `world.streams.*`, which takes the run ID first
+- Keep chunk ordering with `chnk_` ULIDs
 
 ## Test Suite
-All 5 tests must pass:
-- addition: Basic workflow execution
-- idempotency: 110 steps, state reconstruction
-- hooks: Hook/resume mechanism
-- errors: RetryableError, FatalError
-- nullByte: Binary data handling
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` (11 suites; `inBandFence` and `queueAuth` skip because the starter does not declare them). The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests` for positional event IDs. Every test that is not skipped must pass.
 
 ## Key Files
 
@@ -45,17 +42,29 @@ All 5 tests must pass:
 
 ## Error Handling
 
-Use `WorkflowAPIError` from `@workflow/errors` for storage errors:
+Throw the v5 error classes from `@workflow/errors`. The runtime tells them apart with each class's `.is()` check, which matches the error's `name`, so a plain `Error` matches none of them. `WorkflowAPIError` no longer exists.
 
 ```typescript
-import { WorkflowAPIError } from '@workflow/errors';
-
-// 404 for not found
-throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-
-// 409 for conflicts/duplicates
-throw new WorkflowAPIError(`Hook with token ${token} already exists`, { status: 409 });
+import {
+  EntityConflictError,
+  HookNotFoundError,
+  RunExpiredError,
+  TooEarlyError,
+  WorkflowRunNotFoundError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 ```
+
+| Situation | Throw |
+|-----------|-------|
+| The run does not exist | `new WorkflowRunNotFoundError(runId)` |
+| The hook does not exist | `new HookNotFoundError(tokenOrHookId)` |
+| The entity already exists, or the event would change an entity in a terminal state | `new EntityConflictError(message)` |
+| `run_started`, or `step_started`, on a run that already finished | `new RunExpiredError(message, runId, runStatus)` |
+| `step_started` before the step's `retryAfter` | `new TooEarlyError(message, { retryAfter: seconds })` |
+| Any other failure, such as invalid input (400) or a missing step, wait or event (404) | `new WorkflowWorldError(message, { status })` |
+
+See `packages/starter/src/storage.ts` for each case in context.
 
 ## Common Issues
 
@@ -65,4 +74,4 @@ throw new WorkflowAPIError(`Hook with token ${token} already exists`, { status: 
 | Idempotency deadlock | Use TTL-based deduplication, not inflight tracking |
 | Events out of order | Ensure events.list returns ascending sort (oldest first) |
 | Hooks test hanging | Check events.create handles `hook_received` type |
-| Generic 500 errors | Use `WorkflowAPIError` with proper status codes |
+| Runtime does not recognize an error | Throw the `@workflow/errors` class for the case (see Error Handling), not a plain `Error` |

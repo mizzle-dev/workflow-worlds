@@ -68,11 +68,11 @@ close() → stop watcher
 
 1. **Null to Undefined Conversion**: MongoDB stores `undefined` as `null`. Use `cleanMongoDoc()` to convert back.
 
-2. **Upsert for Idempotent Steps**: Steps use `findOneAndUpdate` with `$setOnInsert` to handle duplicate step creation.
+2. **Unique Indexes Settle Races**: A duplicate key error (code 11000) on `steps`, `hooks` or `waits` means the entity already exists, so throw `EntityConflictError`. On `events`, the unique `(runId, eventId)` index arbitrates positions: the loser re-reads the highest position and takes the next one.
 
 3. **Change Streams**: Requires MongoDB replica set. Falls back gracefully to in-process events.
 
-4. **TTL Indexes**: Idempotency keys auto-expire after 60 seconds via MongoDB TTL index.
+4. **Queue Idempotency Window**: `queue()` deduplicates an idempotency key for 60 seconds with an upsert filtered on `createdAt`. A separate TTL index deletes completed and failed messages after the retention period.
 
 ### Collections
 
@@ -80,7 +80,9 @@ close() → stop watcher
 - `steps` - Step execution records
 - `events` - Event log for replay
 - `hooks` - Hook registrations
+- `waits` - Wait records, so a duplicate `wait_completed` is refused
 - `stream_chunks` - Stream output
+- `stream_runs` - Stream names per run
 - `queue_messages` - Persistent message queue (status, locks, retries)
 
 ### Testing
@@ -97,17 +99,32 @@ process.env.WORKFLOW_MONGODB_URI = container.getConnectionString() + '?directCon
 | Issue | Solution |
 |-------|----------|
 | `expected undefined, received null` | Ensure `cleanMongoDoc()` is called on all returned documents |
-| Duplicate key error on steps | Use upsert pattern with `$setOnInsert` |
+| Duplicate key error on steps | Expected on a race. Throw `EntityConflictError` |
 | Change stream errors | Set `WORKFLOW_MONGODB_CHANGE_STREAMS=false` or use replica set |
 | Connection issues in tests | Ensure Docker/OrbStack is running |
 
 ## Error Handling
 
-Use `WorkflowAPIError` from `@workflow/errors`:
+Throw the v5 error classes from `@workflow/errors`. The runtime tells them apart with each class's `.is()` check, which matches the error's `name`, so a plain `Error` matches none of them. `WorkflowAPIError` no longer exists.
 
 ```typescript
-import { WorkflowAPIError } from '@workflow/errors';
-
-throw new WorkflowAPIError(`Run not found: ${id}`, { status: 404 });
-throw new WorkflowAPIError(`Duplicate token`, { status: 409 });
+import {
+  EntityConflictError,
+  HookNotFoundError,
+  RunExpiredError,
+  TooEarlyError,
+  WorkflowRunNotFoundError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 ```
+
+| Situation | Throw |
+|-----------|-------|
+| The run does not exist | `new WorkflowRunNotFoundError(runId)` |
+| The hook does not exist | `new HookNotFoundError(tokenOrHookId)` |
+| The entity already exists, or the event would change an entity in a terminal state | `new EntityConflictError(message)` |
+| `run_started`, or `step_started`, on a run that already finished | `new RunExpiredError(message, runId, runStatus)` |
+| `step_started` before the step's `retryAfter` | `new TooEarlyError(message, { retryAfter: seconds })` |
+| Any other failure, such as invalid input (400) or a missing step, wait or event (404) | `new WorkflowWorldError(message, { status })` |
+
+See `packages/starter/src/storage.ts` for each case in context.
