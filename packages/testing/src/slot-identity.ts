@@ -22,7 +22,7 @@ import {
   type Storage,
 } from '@workflow/world';
 import { EntityConflictError, HookNotFoundError } from '@workflow/errors';
-import { createHook, createRun, createStep } from './storage-compat.js';
+import { completeRun, createHook, createRun, createStep } from './storage-compat.js';
 
 export interface SlotIdentityTestOptions {
   /**
@@ -381,6 +381,41 @@ export function slotIdentityTests(options: SlotIdentityTestOptions) {
         expect(cancelled.run?.status).toBe('cancelled');
         expect((await storage.runs.get(run.runId)).status).toBe('cancelled');
         await expect(storage.hooks.getByToken(token)).rejects.toSatisfy(HookNotFoundError.is);
+      }
+    );
+
+    test.runIf(options.setRunSpecVersion)(
+      'cancelling a finished run that predates positional event IDs changes nothing',
+      async () => {
+        const completed = await newRun(storage, 'slot-pre-positional-completed');
+        await storage.events.create(completed.runId, {
+          eventType: 'run_started',
+          specVersion: SPEC_VERSION_CURRENT,
+        });
+        await completeRun(storage, completed.runId, { done: true });
+        await options.setRunSpecVersion!(completed.runId, SPEC_VERSION_SUPPORTS_SLOT_IDENTITY - 1);
+        const before = await storage.runs.get(completed.runId);
+        await expect(
+          storage.events.create(completed.runId, {
+            eventType: 'run_cancelled',
+            specVersion: SPEC_VERSION_CURRENT,
+          })
+        ).rejects.toSatisfy(EntityConflictError.is);
+        expect(await storage.runs.get(completed.runId)).toEqual(before);
+
+        const cancelled = await newRun(storage, 'slot-pre-positional-cancelled');
+        await storage.events.create(cancelled.runId, {
+          eventType: 'run_cancelled',
+          specVersion: SPEC_VERSION_CURRENT,
+        });
+        await options.setRunSpecVersion!(cancelled.runId, SPEC_VERSION_SUPPORTS_SLOT_IDENTITY - 1);
+        const cancelledBefore = await storage.runs.get(cancelled.runId);
+        const again = await storage.events.create(cancelled.runId, {
+          eventType: 'run_cancelled',
+          specVersion: SPEC_VERSION_CURRENT,
+        });
+        expect(again.run?.status).toBe('cancelled');
+        expect(await storage.runs.get(cancelled.runId)).toEqual(cancelledBefore);
       }
     );
 
