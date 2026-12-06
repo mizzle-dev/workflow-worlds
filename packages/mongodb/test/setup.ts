@@ -76,6 +76,12 @@ export async function createStorage() {
   return { storage };
 }
 
+export async function setRunSpecVersion(runId: string, specVersion: number) {
+  const client = getMongoClient();
+  await client.connect();
+  await client.db('test-extended').collection('runs').updateOne({ runId }, { $set: { specVersion } });
+}
+
 export async function createStreamer() {
   const mod = await import(join(__dirname, '..', 'dist', 'streamer.js'));
   const client = getMongoClient();

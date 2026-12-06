@@ -91,6 +91,10 @@ export async function createStorage() {
   return { storage };
 }
 
+export async function setRunSpecVersion(runId: string, specVersion: number) {
+  await getRedisClient().hset(`test-extended:runs:${runId}`, 'specVersion', String(specVersion));
+}
+
 export async function createStreamer() {
   const mod = await import(join(__dirname, '..', 'dist', 'streamer.js'));
   const client = getRedisClient();

@@ -8,12 +8,14 @@
  * - a lazy `step_started` creates its step exactly once
  * - lookups are scoped to a run
  * - concurrent attribute writes do not lose each other's keys
+ * - a run written before positional event IDs only accepts cancellation
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
 import {
   FIRST_EVENT_SLOT,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   eventIdToSlot,
   slotToEventId,
   type Event,
@@ -27,6 +29,11 @@ export interface SlotIdentityTestOptions {
    * Factory function to create a storage instance.
    */
   createStorage: () => Promise<{ storage: Storage; cleanup?: () => Promise<void> }>;
+  /**
+   * Overwrites a stored run's spec version, to stand in for a run an older
+   * World wrote. Worlds that cannot hold such runs omit it.
+   */
+  setRunSpecVersion?: (runId: string, specVersion: number) => Promise<void>;
 }
 
 async function listAllEvents(storage: Storage, runId: string): Promise<Event[]> {
@@ -341,6 +348,41 @@ export function slotIdentityTests(options: SlotIdentityTestOptions) {
       );
       expectDense(await listAllEvents(storage, run.runId));
     });
+
+    test.runIf(options.setRunSpecVersion)(
+      'a run that predates positional event IDs only accepts cancellation',
+      async () => {
+        const run = await newRun(storage, 'slot-pre-positional');
+        const hookId = `whook_pre-positional-${Date.now()}`;
+        const token = `pre-positional-${Date.now()}`;
+        await createHook(storage, run.runId, { hookId, token });
+        await options.setRunSpecVersion!(run.runId, SPEC_VERSION_SUPPORTS_SLOT_IDENTITY - 1);
+        const eventsBefore = await listAllEvents(storage, run.runId);
+
+        await expect(
+          createStep(storage, run.runId, { stepId: 'wstep_refused', stepName: 's', input: [] })
+        ).rejects.toSatisfy(EntityConflictError.is);
+        await expect(
+          storage.events.create(run.runId, {
+            eventType: 'hook_received',
+            specVersion: SPEC_VERSION_CURRENT,
+            correlationId: hookId,
+            eventData: { payload: { n: 1 } },
+          })
+        ).rejects.toSatisfy(EntityConflictError.is);
+        expect(await listAllEvents(storage, run.runId)).toEqual(eventsBefore);
+        expect((await storage.runs.get(run.runId)).status).toBe('pending');
+        expect((await storage.hooks.getByToken(token)).hookId).toBe(hookId);
+
+        const cancelled = await storage.events.create(run.runId, {
+          eventType: 'run_cancelled',
+          specVersion: SPEC_VERSION_CURRENT,
+        });
+        expect(cancelled.run?.status).toBe('cancelled');
+        expect((await storage.runs.get(run.runId)).status).toBe('cancelled');
+        await expect(storage.hooks.getByToken(token)).rejects.toSatisfy(HookNotFoundError.is);
+      }
+    );
 
     test('refuses a hook delivery after the hook is disposed', async () => {
       const run = await newRun(storage, 'slot-hook-dispose');
