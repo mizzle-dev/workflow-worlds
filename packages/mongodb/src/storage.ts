@@ -152,20 +152,23 @@ function toUint8Array(bytes: Uint8Array): Uint8Array {
  * Binary back into bytes. `Uint8Array` values (serialized payloads) are
  * stored as Binary.
  */
-function cleanMongoDoc<T>(doc: T): T {
+function cleanMongoDoc<T>(doc: T, topLevel = true): T {
   if (doc === null || doc === undefined) return doc;
   if (typeof doc !== 'object') return doc;
   if (ArrayBuffer.isView(doc)) return doc;
   if (isMongoBinaryLike(doc)) return toUint8Array(doc.value()) as T;
-  if (Array.isArray(doc)) return doc.map(cleanMongoDoc) as T;
+  if (Array.isArray(doc)) return doc.map((item) => cleanMongoDoc(item, false)) as T;
   if (doc instanceof Date) return doc;
 
   const result: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(doc as object)) {
-    if (key === '_id' || key === 'attributesVersion' || key === 'entityWrites') continue;
+    if (key === '_id') continue;
+    // Bookkeeping fields live on the stored document only. Nested maps such as
+    // `attributes` hold user keys and must keep every one of them.
+    if (topLevel && (key === 'attributesVersion' || key === 'entityWrites')) continue;
     result[key] =
       typeof value === 'object' && value !== null && !(value instanceof Date)
-        ? cleanMongoDoc(value)
+        ? cleanMongoDoc(value, false)
         : value;
   }
   return result as T;

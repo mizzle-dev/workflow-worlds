@@ -319,6 +319,25 @@ export function slotIdentityTests(options: SlotIdentityTestOptions) {
       expectDense(await listAllEvents(storage, run.runId));
     });
 
+    test('keeps attribute keys that match internal field names', async () => {
+      const run = await newRun(storage, 'slot-attribute-names');
+      const changes = ['entityWrites', 'attributesVersion', 'other'].map((key) => ({
+        key,
+        value: key,
+      }));
+      await storage.events.create(run.runId, {
+        eventType: 'attr_set',
+        specVersion: SPEC_VERSION_CURRENT,
+        correlationId: 'attr-names',
+        eventData: { changes, writer: { type: 'workflow' } },
+      });
+      expect((await storage.runs.get(run.runId)).attributes).toEqual({
+        entityWrites: 'entityWrites',
+        attributesVersion: 'attributesVersion',
+        other: 'other',
+      });
+    });
+
     test('concurrent attr_set writes of disjoint keys all land', async () => {
       const run = await newRun(storage, 'slot-attributes');
       const keys = Array.from({ length: 12 }, (_, index) => `key${index}`);
