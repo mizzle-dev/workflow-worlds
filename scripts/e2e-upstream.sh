@@ -488,6 +488,10 @@ else
   log_warn "resolve-symlinks.sh not found, skipping"
 fi
 
+# These Worlds consume queue messages only after world.start(), which the
+# upstream workbench does not call.
+bash "$SCRIPT_DIR/e2e-start-world.sh" "$UPSTREAM_DIR/workbench/$APP_NAME"
+
 # =============================================================================
 # Step 7: Set environment variables
 # =============================================================================
