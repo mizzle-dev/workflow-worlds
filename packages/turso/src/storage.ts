@@ -375,17 +375,6 @@ export function createStorage(config: StorageConfig): Storage {
   }
 
   /**
-   * The ID a run's next event takes when the run predates slot numbering:
-   * such a run keeps minting ULIDs, which sort after its existing ones.
-   */
-  function legacyEventId(specVersion: number | undefined): string | undefined {
-    if (specVersion === undefined || specVersion >= SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
-      return undefined;
-    }
-    return `${EVENT_ID_PREFIX}${generateUlid()}`;
-  }
-
-  /**
    * Pre-event-sourcing runs (spec version 1) accept only the events an old
    * runtime may still send them: cancellation and wake-ups.
    */
@@ -578,8 +567,16 @@ export function createStorage(config: StorageConfig): Storage {
     if (isLegacySpecVersion(currentRun.specVersion)) {
       return handleLegacyEvent(runId, data, resolveData);
     }
+    if ((currentRun.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
+      // Written before positional event IDs: its log cannot be extended.
+      if (data.eventType === 'run_cancelled') {
+        return handleLegacyEvent(runId, data, resolveData);
+      }
+      throw new EntityConflictError(
+        `Run "${runId}" predates positional event IDs; finish or cancel it on the World version that created it`
+      );
+    }
 
-    const explicitEventId = legacyEventId(currentRun.specVersion);
     const runIsTerminal = isTerminalWorkflowRunStatus(currentRun.status);
     const lazyStepStart =
       data.eventType === 'step_started' && isChildEntityCreationEvent(data);
@@ -592,7 +589,6 @@ export function createStorage(config: StorageConfig): Storage {
         const [result] = await writeBatch([
           appendEventStatement({
             runId,
-            eventId: explicitEventId,
             eventType: 'run_cancelled',
             payload: { eventData: data.eventData },
             specVersion,
@@ -638,7 +634,6 @@ export function createStorage(config: StorageConfig): Storage {
     ): InStatement =>
       appendEventStatement({
         runId,
-        eventId: explicitEventId,
         eventType: data.eventType,
         correlationId: data.correlationId,
         payload: { eventData: 'eventData' in data ? data.eventData : undefined },
