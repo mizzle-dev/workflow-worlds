@@ -47,6 +47,7 @@ import {
   isTerminalWorkflowRunStatus,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   stripEventDataRefs,
   TERMINAL_STEP_STATUSES,
   TERMINAL_WORKFLOW_RUN_STATUSES,
@@ -465,9 +466,17 @@ export async function createStorage(options: {
     if (isLegacySpecVersion(currentRun.specVersion)) {
       return handleLegacyEvent(currentRun, data, resolveData);
     }
-    if ((await redis.exists(keys.eventsSeq(runId))) === 0) {
+    if ((currentRun.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
       // Written before positional event IDs: its log cannot be extended.
       if (data.eventType === 'run_cancelled') {
+        if (currentRun.status === 'cancelled') {
+          return { run: filterRun(currentRun, entityResolveData(resolveData)) };
+        }
+        if (isTerminalWorkflowRunStatus(currentRun.status)) {
+          throw new EntityConflictError(
+            `Cannot transition run from terminal state "${currentRun.status}"`
+          );
+        }
         return handleLegacyEvent(currentRun, data, resolveData);
       }
       throw new EntityConflictError(

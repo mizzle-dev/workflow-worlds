@@ -3,6 +3,6 @@
  */
 
 import { slotIdentityTests } from '@workflow-worlds/testing';
-import { createStorage } from './setup.js';
+import { createStorage, setRunSpecVersion } from './setup.js';
 
-slotIdentityTests({ createStorage });
+slotIdentityTests({ createStorage, setRunSpecVersion });

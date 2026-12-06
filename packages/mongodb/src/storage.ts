@@ -591,6 +591,14 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     if ((currentRun.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
       // Written before positional event IDs: its log cannot be extended.
       if (data.eventType === 'run_cancelled') {
+        if (currentRun.status === 'cancelled') {
+          return { run: filterRun(currentRun, entityResolveData(resolveData)) };
+        }
+        if (isTerminalWorkflowRunStatus(currentRun.status)) {
+          throw new EntityConflictError(
+            `Cannot transition run from terminal state "${currentRun.status}"`
+          );
+        }
         return handleLegacyEvent(runId, data, resolveData);
       }
       throw new EntityConflictError(

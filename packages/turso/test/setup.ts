@@ -90,6 +90,14 @@ export async function createStorage() {
   return { storage };
 }
 
+export async function setRunSpecVersion(runId: string, specVersion: number) {
+  const client = await getExtendedClient();
+  await client.execute({
+    sql: 'UPDATE workflow_runs SET spec_version = ? WHERE run_id = ?',
+    args: [specVersion, runId],
+  });
+}
+
 export async function createStreamer() {
   const mod = await import(join(__dirname, '..', 'dist', 'streamer.js'));
   const client = await getExtendedClient();
