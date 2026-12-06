@@ -170,7 +170,7 @@ jobs:
         working-directory: .upstream
         run: |
           TARBALL=$(readlink -f ../.tarballs/workflow-worlds-turso-*.tgz | head -1)
-          pnpm --filter ${{ env.APP_NAME }} add "$TARBALL"
+          pnpm --filter ${{ env.APP_NAME }} add "$TARBALL" --config.strict-dep-builds=false
 
       - name: Setup turso database
         working-directory: .upstream/workbench/${{ env.APP_NAME }}
@@ -285,7 +285,7 @@ jobs:
         working-directory: .upstream
         run: |
           TARBALL=$(readlink -f ../.tarballs/workflow-worlds-mongodb-*.tgz | head -1)
-          pnpm --filter ${{ env.APP_NAME }} add "$TARBALL"
+          pnpm --filter ${{ env.APP_NAME }} add "$TARBALL" --config.strict-dep-builds=false
 
       - name: Resolve symlinks
         working-directory: .upstream
@@ -395,7 +395,7 @@ jobs:
         working-directory: .upstream
         run: |
           TARBALL=$(readlink -f ../.tarballs/workflow-worlds-redis-*.tgz | head -1)
-          pnpm --filter ${{ env.APP_NAME }} add "$TARBALL"
+          pnpm --filter ${{ env.APP_NAME }} add "$TARBALL" --config.strict-dep-builds=false
 
       - name: Resolve symlinks
         working-directory: .upstream
