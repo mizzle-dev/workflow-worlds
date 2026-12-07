@@ -19,6 +19,7 @@
 
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -90,6 +91,13 @@ import {
 } from './spec9.js';
 import { decideRateWrite, planRateWrite } from './spec10.js';
 import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
+import {
+  decideHookCreate,
+  forceClaimedBy,
+  HOOK_CLAIM_MAX_ATTEMPTS,
+  lostRoundBackoff,
+  type TokenHolder,
+} from './hook-claim.js';
 import { generateUlid } from './utils.js';
 
 
@@ -107,7 +115,12 @@ const TERMINAL_STEP = [...TERMINAL_STEP_STATUSES];
 
 type WorkflowRunDocument = WorkflowRun & Document;
 type StepDocument = Step & Document;
-type HookDocument = Hook & Document;
+/**
+ * `releaseAt` is set by the terminal sweep on a hook it retains, so it is
+ * unset exactly while the hook's run is alive. `receiveWrites` exists only so
+ * a delivery writes the hook and write-conflicts with a takeover deleting it.
+ */
+type HookDocument = Hook & Document & { releaseAt?: Date; receiveWrites?: number };
 type WaitDocument = Wait & Document;
 interface EventDocument extends Document {
   runId: string;
@@ -119,6 +132,9 @@ interface EventDocument extends Document {
   seqInBand?: number;
   createdAt: Date;
 }
+
+/** An event for `commitWith` to append: to the commit's run unless `runId` names another. */
+type EventInsert = Omit<EventDocument, 'runId' | 'eventId'> & { runId?: string };
 
 /** A rate limit key's next free slot, shared by every run. */
 interface RateLimitDocument {
@@ -234,12 +250,18 @@ function filterStep(step: Step, resolveData: ResolveData = 'all'): Step {
   return step;
 }
 
-function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
+function filterHook(stored: Hook, resolveData: ResolveData = 'all'): Hook {
+  const { releaseAt: _releaseAt, receiveWrites: _receiveWrites, ...hook } = stored as HookDocument;
   if (resolveData === 'none') {
     const { metadata: _metadata, ...rest } = hook;
     return rest as Hook;
   }
-  return hook;
+  return hook as Hook;
+}
+
+/** Matches hooks that still hold their token: run alive, or retention not yet over. */
+function holdingToken(now: Date): Document {
+  return { $or: [{ releaseAt: { $exists: false } }, { releaseAt: { $gt: now } }] };
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
@@ -330,6 +352,7 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     hooksCollection.createIndex({ hookId: 1 }, { unique: true }),
     hooksCollection.createIndex({ token: 1 }, { unique: true }),
     hooksCollection.createIndex({ runId: 1 }),
+    hooksCollection.createIndex({ releaseAt: 1 }, { expireAfterSeconds: 0 }),
 
     waitsCollection.createIndex({ runId: 1, waitId: 1 }, { unique: true }),
   ]);
@@ -434,14 +457,18 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
         }));
       if (eventUpdates.length > 0) await eventsCollection.bulkWrite(eventUpdates, { session });
       const hooks = await hooksCollection.find({ runId }, { session }).toArray();
-      if (hooks.length > 0) {
+      const hookUpdates = hooks
+        .map((hook) => ({
+          _id: hook._id,
+          metadata: purgedHook(cleanMongoDoc(hook) as Hook, stub).metadata,
+        }))
+        .filter((item) => item.metadata !== undefined);
+      if (hookUpdates.length > 0) {
         await hooksCollection.bulkWrite(
-          hooks.map((hook) => ({
+          hookUpdates.map(({ _id, metadata }) => ({
             updateOne: {
-              filter: { _id: hook._id },
-              update: {
-                $set: stripUndefined({ metadata: purgedHook(cleanMongoDoc(hook) as Hook, stub).metadata }),
-              },
+              filter: { _id },
+              update: { $set: { metadata } },
             },
           })),
           { session }
@@ -601,13 +628,15 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     fence: Fence,
     mutate: (
       session?: ClientSession
-    ) => Promise<{ value: T; events: Omit<EventDocument, 'runId' | 'eventId'>[] }>
+    ) => Promise<{ value: T; events: EventInsert[] }>
   ): Promise<{ value: T; events: Event[] }> {
     if (!supportsTransactions) {
       if (fence.kind === 'in-band') throw standaloneFenceError();
       const { value, events } = await mutate(undefined);
       const appended: Event[] = [];
-      for (const body of events) appended.push(await appendEvent(runId, body));
+      for (const { runId: target = runId, ...body } of events) {
+        appended.push(await appendEvent(target, body));
+      }
       return { value, events: appended };
     }
     for (let attempt = 0; attempt < SLOT_INSERT_MAX_ATTEMPTS; attempt++) {
@@ -616,7 +645,16 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
           const tail = await readTail(runId, session);
           assertFence(runId, fence, tail);
           const { value, events } = await mutate(session);
-          const appended = await insertBlock(runId, tail, events, fence, session);
+          const otherEvents = events.filter((e) => e.runId && e.runId !== runId);
+          const ownEvents = events
+            .filter((e) => !e.runId || e.runId === runId)
+            .map(({ runId: _r, ...rest }) => rest);
+          const appended: Event[] = [];
+          for (const { runId: target, ...body } of otherEvents) {
+            const otherTail = await readTail(target!, session);
+            appended.push(...(await insertBlock(target!, otherTail, [body], OUT_OF_BAND, session)));
+          }
+          appended.push(...(await insertBlock(runId, tail, ownEvents, fence, session)));
           return { value, events: appended };
         });
       } catch (error) {
@@ -662,6 +700,67 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
   }
 
   /**
+   * Releases the hooks of a run that just ended: deletes each one, except a
+   * hook whose `tokenRetentionUntil` is still ahead, which keeps its token
+   * until then. Call it in the write that makes the run terminal.
+   */
+  async function sweepRunHooks(runId: string, now: Date, session?: ClientSession): Promise<void> {
+    await hooksCollection.deleteMany(
+      { runId, tokenRetentionUntil: { $not: { $gt: now } } },
+      { session }
+    );
+    await hooksCollection.updateMany(
+      { runId },
+      [{ $set: { releaseAt: '$tokenRetentionUntil' } }],
+      { session }
+    );
+  }
+
+  /** The hook holding `token`, with what `decideHookCreate` needs from its run. */
+  async function readTokenHolder(token: string, now: Date): Promise<TokenHolder | null> {
+    const hook = await hooksCollection.findOne(
+      { token, ...holdingToken(now) },
+      { projection: { runId: 1, hookId: 1 } }
+    );
+    if (!hook) return null;
+    const run = await runsCollection.findOne(
+      { runId: hook.runId },
+      { projection: { status: 1, specVersion: 1, workflowName: 1, deploymentId: 1 } }
+    );
+    return {
+      runId: hook.runId,
+      hookId: hook.hookId,
+      run: {
+        live: run !== null && !isTerminalWorkflowRunStatus(run.status),
+        status: run?.status,
+        specVersion: run?.specVersion,
+        workflowName: run?.workflowName,
+        deploymentId: run?.deploymentId,
+      },
+    };
+  }
+
+  /**
+   * Refuses a delivery to a hook its run no longer holds. When a takeover
+   * disposed the hook, the error names the token's current holder, so a
+   * caller resuming the hook follows the chain to its end.
+   */
+  async function refuseReceive(runId: string, hookId: string, token?: string): Promise<never> {
+    const disposals = await eventsCollection
+      .find({ runId, correlationId: hookId, eventType: 'hook_disposed' })
+      .toArray();
+    const by = forceClaimedBy(disposals.map(toEvent));
+    if (!by) throw new HookNotFoundError(hookId);
+    const claimedToken = token ?? by.token ?? '';
+    const holder = await readTokenHolder(claimedToken, new Date());
+    throw new HookForceClaimedError(
+      claimedToken,
+      holder?.runId ?? by.runId,
+      holder?.hookId ?? by.hookId
+    );
+  }
+
+  /**
    * The report half of bump-and-report: the events occupying the positions
    * between the one the writer expected (`eventCount + 1`) and the one its
    * write landed on. A position is only written once the one below it is
@@ -703,7 +802,7 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
         { runId },
         { $set: { status: 'cancelled', completedAt: now, updatedAt: now } }
       );
-      await hooksCollection.deleteMany({ runId });
+      await sweepRunHooks(runId, now);
       const run = await getRunById(runId);
       return { run: run ? filterRun(run, entityResolveData(resolveData)) : undefined };
     }
@@ -1446,7 +1545,7 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
           );
           if (updated) {
             // A run that ended releases its hook tokens and its waits.
-            await hooksCollection.deleteMany({ runId }, { session });
+            await sweepRunHooks(runId, new Date(), session);
             await waitsCollection.deleteMany({ runId }, { session });
           }
           return {
@@ -1766,73 +1865,181 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
       case 'hook_created': {
         const hookId = data.correlationId;
         const { token } = data.eventData;
-        const conflict = async (owner: Hook | null) => {
-          if (owner && owner.hookId === hookId && owner.runId === runId) {
+        if (data.eventData.force === true && declaredInBandFence && !supportsTransactions) {
+          throw standaloneFenceError();
+        }
+        // Without a transaction a takeover cannot be ordered against a
+        // delivery to the victim, so a forced create is an ordinary one.
+        const force = data.eventData.force === true && supportsTransactions;
+        const { tokenRetentionUntil } = data.eventData;
+        // A replay whose hook another run has since taken over must not take
+        // the token back.
+        if (
+          await eventsCollection.findOne(
+            { runId, correlationId: hookId, eventType: 'hook_created' },
+            { projection: { _id: 1 } }
+          )
+        ) {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
+          const wallNow = new Date();
+          const holder = await readTokenHolder(token, wallNow);
+          const decision = decideHookCreate({ runId, hookId, force }, holder);
+          if (decision.kind === 'duplicate') {
             throw new EntityConflictError(`Hook "${hookId}" already created`);
           }
-          const { events } = await commitWith(runId, fence9, async () => ({
-            value: undefined,
-            events: [
-              {
-                ...body,
-                eventType: 'hook_conflict',
-                eventData: { token, conflictingRunId: owner?.runId },
-              },
-            ],
-          }));
-          return finish(events[0], {}, events.length);
-        };
-        const owner = await hooksCollection.findOne({ token });
-        if (owner) return conflict(cleanMongoDoc(owner) as Hook);
-        const hook: Hook = {
-          runId,
-          hookId,
-          token,
-          metadata: data.eventData.metadata,
-          ownerId: 'mongodb-owner',
-          projectId: 'mongodb-project',
-          environment: 'development',
-          createdAt: at,
-          specVersion,
-          isWebhook: data.eventData.isWebhook,
-          isSystem: data.eventData.isSystem,
-        };
-        try {
-          const { events } = await commitWith(runId, fence9, async (session) => {
-            await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
-            await ensureRunAlive(runId, session, () => hooksCollection.deleteOne({ hookId, runId }));
-            return { value: undefined, events: [body] };
-          });
-          return finish(events[0], { hook: filterHook(hook, entityRD) }, events.length);
-        } catch (error) {
-          if (!isMongoDuplicateKeyError(error)) throw error;
-          const raced = await hooksCollection.findOne({ token });
-          return conflict(raced ? (cleanMongoDoc(raced) as Hook) : null);
+          if (decision.kind === 'conflict') {
+            const { events } = await commitWith(runId, fence9, async () => ({
+              value: undefined,
+              events: [
+                {
+                  ...body,
+                  eventType: 'hook_conflict',
+                  eventData: {
+                    token,
+                    conflictingRunId: decision.conflictingRunId,
+                    ...(decision.forceRefusedReason && {
+                      forceRefusedReason: decision.forceRefusedReason,
+                    }),
+                  },
+                },
+              ],
+            }));
+            return finish(events[0], {}, events.length);
+          }
+          const hook: Hook = {
+            runId,
+            hookId,
+            token,
+            metadata: data.eventData.metadata,
+            ownerId: 'mongodb-owner',
+            projectId: 'mongodb-project',
+            environment: 'development',
+            createdAt: at,
+            specVersion,
+            isWebhook: data.eventData.isWebhook,
+            isSystem: data.eventData.isSystem,
+            // Stored as a Date: the sweep and reads compare it with $gt, which
+            // never matches a string.
+            tokenRetentionUntil: tokenRetentionUntil && new Date(tokenRetentionUntil),
+            ...(decision.kind === 'takeover' && { claimedFrom: decision.claimedFrom }),
+          };
+          const events: EventInsert[] = [];
+          if (decision.kind === 'takeover') {
+            const { victim, claimedFrom } = decision;
+            if (victim.live) {
+              events.push({
+                runId: victim.runId,
+                eventType: 'hook_disposed',
+                correlationId: victim.hookId,
+                eventData: { token, forceClaimedBy: { runId, hookId } },
+                specVersion: holder?.run.specVersion ?? specVersion,
+                createdAt: at,
+              });
+            }
+            events.push({
+              ...body,
+              eventData: { ...data.eventData, forceClaimedFrom: claimedFrom },
+            });
+          } else {
+            events.push(body);
+          }
+          try {
+            const { value: committed, events: appended } = await commitWith(
+              runId,
+              fence9,
+              async (session) => {
+                if (
+                  await eventsCollection.findOne(
+                    { runId, correlationId: hookId, eventType: 'hook_created' },
+                    { projection: { _id: 1 }, session }
+                  )
+                ) {
+                  throw new EntityConflictError(`Hook "${hookId}" already created`);
+                }
+                if (decision.kind === 'takeover') {
+                  // The victim still holds the token, and has neither ended
+                  // (if it was live) nor lapsed (if it was retained).
+                  const { victim } = decision;
+                  const removed = await hooksCollection.findOneAndDelete(
+                    {
+                      hookId: victim.hookId,
+                      runId: victim.runId,
+                      token,
+                      ...(victim.live
+                        ? { releaseAt: { $exists: false } }
+                        : holdingToken(wallNow)),
+                    },
+                    { session }
+                  );
+                  if (!removed) return { value: false, events: [] };
+                } else {
+                  // A retained hook whose retention ran out still occupies the
+                  // unique token index until this, or the TTL monitor, deletes it.
+                  await hooksCollection.deleteOne(
+                    { token, releaseAt: { $lte: wallNow } },
+                    { session }
+                  );
+                }
+                await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
+                await ensureRunAlive(runId, session, () =>
+                  hooksCollection.deleteOne({ hookId, runId })
+                );
+                return { value: true, events };
+              }
+            );
+            if (committed) {
+              const allocated = appended.filter((event) => event.runId === runId).length;
+              return finish(appended.at(-1)!, { hook: filterHook(hook, entityRD) }, allocated);
+            }
+          } catch (error) {
+            // Another create took the token or this hookId first: decide again.
+            if (!isMongoDuplicateKeyError(error)) throw error;
+          }
+          await lostRoundBackoff(attempt);
         }
+        throw new WorkflowWorldError(
+          `Could not create hook "${hookId}" for token under contention`,
+          { status: 503 }
+        );
       }
 
       case 'hook_received': {
-        const hook = await hooksCollection.findOne({ hookId: data.correlationId, runId });
-        if (!hook) throw new HookNotFoundError(data.correlationId);
-        const { events } = await commitWith(runId, fence9, async (session) => {
-          // Re-checked in the commit, so a delivery inside a transaction cannot
-          // land after the disposal it races.
-          if (session) {
-            const stillThere = await hooksCollection.findOne(
-              { hookId: data.correlationId, runId },
-              { session }
+        const hookId = data.correlationId;
+        // Without a transaction this is check-then-append: a delivery can
+        // land after a concurrent terminal transition.
+        if (runIsTerminal) return refuseReceive(runId, hookId, data.eventData.token);
+        const { value: held, events } = await commitWith(runId, fence9, async (session) => {
+          if (!session) {
+            const hook = await hooksCollection.findOne(
+              { hookId, runId },
+              { projection: { _id: 1 } }
             );
-            if (!stillThere) throw new HookNotFoundError(data.correlationId);
+            return { value: hook !== null, events: hook ? [body] : [] };
           }
-          return { value: undefined, events: [body] };
+          // A write, not a read: a takeover or sweep that deletes or retains
+          // this hook write-conflicts with it, so the delivery lands before
+          // the disposal or is refused after it.
+          const { matchedCount } = await hooksCollection.updateOne(
+            { hookId, runId },
+            { $inc: { receiveWrites: 1 } },
+            { session }
+          );
+          if (matchedCount === 0) return { value: false, events: [] };
+          await ensureRunAlive(runId, session, async () => undefined);
+          return { value: true, events: [body] };
         });
+        if (!held) return refuseReceive(runId, hookId, data.eventData.token);
         return finish(events[0], {}, events.length);
       }
 
       case 'hook_disposed': {
+        if (runIsTerminal) throw new HookNotFoundError(data.correlationId);
         const { value: removed, events } = await commitWith(runId, fence9, async (session) => {
+          // A retained hook belongs to an ended run, which disposes nothing.
           const deleted = await hooksCollection.findOneAndDelete(
-            { hookId: data.correlationId, runId },
+            { hookId: data.correlationId, runId, releaseAt: { $exists: false } },
             { session }
           );
           return { value: deleted, events: deleted ? [body] : [] };
@@ -2029,19 +2236,19 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
 
     hooks: {
       async get(hookId: string, params?: GetHookParams) {
-        const hook = await hooksCollection.findOne({ hookId });
+        const hook = await hooksCollection.findOne({ hookId, ...holdingToken(new Date()) });
         if (!hook) throw new HookNotFoundError(hookId);
         return filterHook(cleanMongoDoc(hook) as Hook, params?.resolveData);
       },
 
       async getByToken(token: string, params?: GetHookParams) {
-        const hook = await hooksCollection.findOne({ token });
+        const hook = await hooksCollection.findOne({ token, ...holdingToken(new Date()) });
         if (!hook) throw new HookNotFoundError(token);
         return filterHook(cleanMongoDoc(hook) as Hook, params?.resolveData);
       },
 
       async list(params: ListHooksParams) {
-        const filter: Document = {};
+        const filter: Document = holdingToken(new Date());
         if (params.runId) filter.runId = params.runId;
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         const cursor = params.pagination?.cursor;

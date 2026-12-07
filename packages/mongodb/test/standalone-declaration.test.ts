@@ -113,11 +113,16 @@ describe('declaresInBandFence', () => {
         inBandFence: true,
         maxConcurrency: true,
         rateLimits: true,
+        hookRetention: { active: true },
+        hookForceClaim: true,
       });
       expect(fenced.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 
       const standalone = createWorld({ mongoUrl: 'mongodb://127.0.0.1:27017/wf' });
-      expect(standalone.capabilities).toEqual({ maxConcurrency: true });
+      expect(standalone.capabilities).toEqual({
+        maxConcurrency: true,
+        hookRetention: { active: true },
+      });
       expect(standalone.specVersion).toBe(SPEC_VERSION_CURRENT);
     } finally {
       if (prevFence !== undefined) process.env.WORKFLOW_MONGODB_IN_BAND_FENCE = prevFence;
@@ -235,7 +240,10 @@ describe('standalone fail-closed refusal and spec 8 compatibility', () => {
 
     try {
       const defaultWorld = createWorld({ mongoUrl: uri, databaseName: dbName });
-      expect(defaultWorld.capabilities).toEqual({ maxConcurrency: true });
+      expect(defaultWorld.capabilities).toEqual({
+        maxConcurrency: true,
+        hookRetention: { active: true },
+      });
       expect(defaultWorld.specVersion).toBe(SPEC_VERSION_CURRENT);
 
       const created = await defaultWorld.events.create(null, {
@@ -264,6 +272,8 @@ describe('standalone fail-closed refusal and spec 8 compatibility', () => {
         inBandFence: true,
         maxConcurrency: true,
         rateLimits: true,
+        hookRetention: { active: true },
+        hookForceClaim: true,
       });
       expect(forcedWorld.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 
