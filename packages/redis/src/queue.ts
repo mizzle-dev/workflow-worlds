@@ -325,9 +325,11 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
-          // Owner-gated: a stale delivery must not bump handoffs after a
-          // newer delivery claimed the message. moveToDelayed still runs so
-          // BullMQ can reject a lost lock; a no-op handoff incr is fine then.
+          // BullMQ must accept the delay before we count a handoff. Incrementing
+          // first let a lost lock bump handoffs even though moveToDelayed then
+          // threw, so the next delivery kept the same attempt. Owner-gate the
+          // incr so a successor that already claimed the message is untouched.
+          await job.moveToDelayed(Date.now(), token);
           await client.eval(
             INCR_HANDOFF_IF_OWNER_SCRIPT,
             2,
@@ -337,7 +339,6 @@ export async function createQueue(options: {
             String(COUNT_TTL_SECONDS)
           );
           await releaseGate();
-          await job.moveToDelayed(Date.now(), token);
           throw new DelayedError();
         }
 
