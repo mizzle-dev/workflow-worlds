@@ -317,6 +317,16 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
   }
 
   /**
+   * A finished zero-retention run with no `expiredAt` lost its purge: the
+   * process stopped between the terminal commit and the purge. Reading it
+   * finishes the purge, so its data never outlives the first read.
+   */
+  async function purgedOnRead(run: WorkflowRun): Promise<WorkflowRun | undefined> {
+    if (run.expiredAt || !purgesOnFinish(run)) return undefined;
+    return purgeRunIfRequested(run.runId);
+  }
+
+  /**
    * Deletes a finished run's user data when it asked for zero retention (see
    * retention.ts), in one transaction where the deployment allows. Idempotent,
    * so it also runs after a step write lands on an ended run, and after a
@@ -1353,7 +1363,7 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
       async get(id: string, params?: GetWorkflowRunParams) {
         const run = await getRunById(id);
         if (!run) throw new WorkflowRunNotFoundError(id);
-        return filterRun(run, params?.resolveData) as any;
+        return filterRun((await purgedOnRead(run)) ?? run, params?.resolveData) as any;
       },
 
       async list(params?: ListWorkflowRunsParams) {

@@ -53,6 +53,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
@@ -348,6 +349,16 @@ export function createStorage(config: StorageConfig): Storage {
 
   async function writeBatch(statements: InStatement[]): Promise<ResultSet[]> {
     return client.batch(statements, 'write');
+  }
+
+  /**
+   * A finished zero-retention run with no `expiredAt` lost its purge: the
+   * process stopped between the terminal commit and the purge. Reading it
+   * finishes the purge, so its data never outlives the first read.
+   */
+  async function purgedOnRead(run: WorkflowRun): Promise<WorkflowRun | undefined> {
+    if (run.expiredAt || !purgesOnFinish(run)) return undefined;
+    return purgeRunIfRequested(run.runId);
   }
 
   /**
@@ -1074,9 +1085,13 @@ export function createStorage(config: StorageConfig): Storage {
         if (results[1].rows.length === 0) {
           return stepNotUpdated(stepId);
         }
-        // Read after the commit, not before it: a run that ended in between
-        // either sees this write in its own purge or is purged again here.
-        await purgeRunIfRequested(runId);
+        // A step still running when its run ended may settle afterwards. The
+        // purge re-reads the run after this commit, so a run that ended after
+        // `currentRun` was read is caught too. A run that never asked for
+        // zero retention cannot start asking, since `$retention` is reserved.
+        if (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) {
+          await purgeRunIfRequested(runId);
+        }
         const step = rowToStep((await getStepRow(runId, stepId))!);
         return finish(results[1].rows[0], { step: filterStep(step, entityRD) });
       }
@@ -1270,7 +1285,8 @@ export function createStorage(config: StorageConfig): Storage {
       async get(id: string, params?: { resolveData?: ResolveData }) {
         const row = await getRunRow(id);
         if (!row) throw new WorkflowRunNotFoundError(id);
-        return filterRun(rowToRun(row), params?.resolveData) as any;
+        const run = rowToRun(row);
+        return filterRun((await purgedOnRead(run)) ?? run, params?.resolveData) as any;
       },
 
       async list(params?: ListWorkflowRunsParams) {

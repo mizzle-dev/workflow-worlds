@@ -45,6 +45,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
@@ -301,6 +302,16 @@ export async function createStorage(options: {
         m: step.stepId,
       },
     ];
+  }
+
+  /**
+   * A finished zero-retention run with no `expiredAt` lost its purge: the
+   * process stopped between the terminal commit and the purge. Reading it
+   * finishes the purge, so its data never outlives the first read.
+   */
+  async function purgedOnRead(run: WorkflowRun): Promise<WorkflowRun | undefined> {
+    if (run.expiredAt || !purgesOnFinish(run)) return undefined;
+    return purgeRunIfRequested(run.runId);
   }
 
   /**
@@ -921,9 +932,13 @@ export async function createStorage(options: {
           body
         );
         // A step still running when its run ended may settle afterwards. The
-        // run is re-read rather than trusting `runIsTerminal`: the run may
-        // have ended, and been purged, between that read and this commit.
-        if (await purgeRunIfRequested(runId)) {
+        // purge re-reads the run after this commit, so a run that ended after
+        // `currentRun` was read is caught too. A run that never asked for
+        // zero retention cannot start asking, since `$retention` is reserved.
+        if (
+          (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) &&
+          (await purgeRunIfRequested(runId))
+        ) {
           return finish(event!, { step: filterStep((await readStep(runId, stepId))!, entityRD) });
         }
         const step = { ...existing, ...changes } as Step;
@@ -1225,7 +1240,7 @@ export async function createStorage(options: {
       async get(id: string, params?: { resolveData?: ResolveData }) {
         const run = await readRun(id);
         if (!run) throw new WorkflowRunNotFoundError(id);
-        return filterRun(run, params?.resolveData) as any;
+        return filterRun((await purgedOnRead(run)) ?? run, params?.resolveData) as any;
       },
       list: listRuns as Storage['runs']['list'],
     } as Storage['runs'],

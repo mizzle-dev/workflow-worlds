@@ -96,6 +96,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
   );
   const chunksCollection = db.collection<StreamChunk>('stream_chunks');
   const streamRunsCollection = db.collection<StreamRun>('stream_runs');
+  const runsCollection = db.collection<{ runId: string; expiredAt?: Date }>('runs');
 
   // Create indexes
   await Promise.all([
@@ -205,6 +206,18 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     emitter.emit(`append:${name}`);
   }
 
+  /**
+   * Deletes what a write stored for a run whose data was purged: a step still
+   * running when its run ended must not leave data. The purge stamps the
+   * run's `expiredAt` before it deletes chunks, so either it deletes these or
+   * this check sees the stamp.
+   */
+  async function dropIfPurged(runId: string, name: string): Promise<void> {
+    if (await runsCollection.findOne({ runId, expiredAt: { $exists: true } }, { projection: { _id: 1 } })) {
+      await purgeStreams([name]);
+    }
+  }
+
   function toBytes(chunk: string | Uint8Array): Uint8Array {
     return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
   }
@@ -240,8 +253,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
      */
     async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
       // Await runId if it's a promise (ensures proper ordering)
-      await registerStream(await runId, name);
+      const resolvedRunId = await runId;
+      await registerStream(resolvedRunId, name);
       await appendChunks(name, [{ data: toBytes(chunk), eof: false }]);
+      await dropIfPurged(resolvedRunId, name);
     },
 
     /**
@@ -252,8 +267,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
       name: string,
       chunks: (string | Uint8Array)[]
     ): Promise<void> {
-      await registerStream(await runId, name);
+      const resolvedRunId = await runId;
+      await registerStream(resolvedRunId, name);
       await appendChunks(name, chunks.map((chunk) => ({ data: toBytes(chunk), eof: false })));
+      await dropIfPurged(resolvedRunId, name);
     },
 
     /**
@@ -409,16 +426,13 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
    * empty and done rather than as one still being written.
    */
   async function purgeRunStreams(runId: string): Promise<void> {
-    for (const name of await streams.list(runId)) {
+    await purgeStreams(await streams.list(runId));
+  }
+
+  async function purgeStreams(names: string[]): Promise<void> {
+    for (const name of names) {
       await chunksCollection.deleteMany({ streamName: name });
-      await chunksCollection.insertOne({
-        chunkId: `chnk_${generateUlid()}`,
-        streamName: name,
-        data: new Uint8Array(0),
-        eof: true,
-        createdAt: new Date(),
-      });
-      emitter.emit(`close:${name}`);
+      await appendChunks(name, [{ data: new Uint8Array(0), eof: true }]);
     }
   }
 

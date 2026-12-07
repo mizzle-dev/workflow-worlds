@@ -190,6 +190,37 @@ export function retentionTests(options: RetentionTestOptions) {
       expectNoSecret(await allEvents(runId));
     });
 
+    test('a stream written after the purge keeps no data', async () => {
+      const runId = await createRun({ [RETENTION_ATTRIBUTE]: RETENTION_ZERO });
+      const { streamName } = await populate(runId);
+      await event(runId, 'run_completed', undefined, { output: [SECRET] });
+
+      const lateStream = `late_${runId}`;
+      await world.streams.write(runId, streamName, new TextEncoder().encode(SECRET));
+      await world.streams.write(runId, lateStream, new TextEncoder().encode(SECRET));
+      await world.streams.writeMulti?.(runId, lateStream, [new TextEncoder().encode(SECRET)]);
+
+      for (const name of [streamName, lateStream]) {
+        const chunks = await world.streams.getChunks(runId, name);
+        expect(chunks.data).toHaveLength(0);
+      }
+    });
+
+    test('a failed step keeps its status and loses its error', async () => {
+      const runId = await createRun({ [RETENTION_ATTRIBUTE]: RETENTION_ZERO });
+      const stepId = `failed_${runId}`;
+      await event(runId, 'step_created', stepId, { stepName: 'failingStep', input: [SECRET] });
+      await event(runId, 'step_started', stepId, {});
+      await event(runId, 'step_failed', stepId, { error: { message: SECRET } });
+      await event(runId, 'run_failed', undefined, { error: { message: SECRET }, errorCode: 'STEP_FAILED' });
+
+      const run = await world.runs.get(runId);
+      const step = await world.steps.get(runId, stepId);
+      expect(step.status).toBe('failed');
+      expect(step.error).toEqual(stubFor(run));
+      expect(run.errorCode).toBe('STEP_FAILED');
+    });
+
     test.each([
       ['no retention attribute', undefined],
       ['the default retention', { [RETENTION_ATTRIBUTE]: 'default' }],

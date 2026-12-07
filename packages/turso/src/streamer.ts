@@ -96,19 +96,24 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
   }
 
-  async function insertChunks(name: string, chunks: Uint8Array[]): Promise<void> {
+  async function insertChunks(runId: string, name: string, chunks: Uint8Array[]): Promise<void> {
     if (chunks.length === 0) return;
     const nowStr = new Date().toISOString();
     // Allocate every ID before writing so the batch keeps its order.
     const written = chunks.map((data) => ({ chunkId: `chnk_${generateUlid()}`, data }));
-    await client.batch(
+    // A chunk for a run whose data was purged is dropped: the guard and the
+    // purge's `expired_at` commit in SQLite's single writer, so a chunk is
+    // either refused here or written before the purge deletes it.
+    const results = await client.batch(
       written.map(({ chunkId, data }) => ({
         sql: `INSERT INTO stream_chunks (chunk_id, stream_name, data, is_eof, created_at)
-              VALUES (?, ?, ?, 0, ?)`,
-        args: [chunkId, name, data, nowStr],
+              SELECT ?, ?, ?, 0, ?
+              WHERE NOT EXISTS (SELECT 1 FROM workflow_runs WHERE run_id = ? AND expired_at IS NOT NULL)`,
+        args: [chunkId, name, data, nowStr, runId],
       })),
       'write'
     );
+    if (results.some((result) => result.rowsAffected === 0)) return;
     emitter.emit(`append:${name}`);
   }
 
@@ -135,8 +140,9 @@ export function createStreamer(config: StreamerConfig): Streamer & {
      * Writes a chunk of data to a named stream.
      */
     async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
-      await registerStream(await runId, name);
-      await insertChunks(name, [toBytes(chunk)]);
+      const resolvedRunId = await runId;
+      await registerStream(resolvedRunId, name);
+      await insertChunks(resolvedRunId, name, [toBytes(chunk)]);
     },
 
     /**
@@ -147,8 +153,9 @@ export function createStreamer(config: StreamerConfig): Streamer & {
       name: string,
       chunks: (string | Uint8Array)[]
     ): Promise<void> {
-      await registerStream(await runId, name);
-      await insertChunks(name, chunks.map(toBytes));
+      const resolvedRunId = await runId;
+      await registerStream(resolvedRunId, name);
+      await insertChunks(resolvedRunId, name, chunks.map(toBytes));
     },
 
     /**
@@ -308,7 +315,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
       ]),
       'write'
     );
-    for (const name of names) emitter.emit(`close:${name}`);
+    for (const name of names) emitter.emit(`append:${name}`);
   }
 
   return { streams, purgeRunStreams };

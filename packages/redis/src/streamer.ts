@@ -57,19 +57,21 @@ export async function createStreamer(options: {
     closed: (name: string) => `${prefix}:stream:${name}:closed`,
     channel: (name: string) => `${prefix}:stream:channel:${name}`,
     runStreams: (runId: string) => `${prefix}:stream:runs:${runId}`,
+    /** The run's hash, written by storage (`keys.run` in storage.ts). */
+    run: (runId: string) => `${prefix}:runs:${runId}`,
   };
 
   function toBuffer(chunk: string | Uint8Array): Buffer {
     return typeof chunk === 'string' ? Buffer.from(chunk, 'utf-8') : Buffer.from(chunk);
   }
 
-  async function appendChunks(name: string, chunks: Buffer[]): Promise<void> {
+  async function appendChunks(runId: string, name: string, chunks: Buffer[]): Promise<void> {
     if (chunks.length === 0) return;
-    const pipeline = redis.pipeline();
+    const multi = redis.multi();
     const chunkIds = chunks.map(() => `chnk_${generateUlid()}`);
     chunks.forEach((data, i) => {
       // Add to Redis Stream with MAXLEN to prevent unbounded growth
-      pipeline.xadd(
+      multi.xadd(
         keys.stream(name),
         'MAXLEN',
         '~',
@@ -83,6 +85,17 @@ export async function createStreamer(options: {
         'false'
       );
     });
+    // A step still running when its run was purged must not leave data. The
+    // purge commits the run's `expiredAt` before it deletes chunks, and this
+    // check runs in the same MULTI as the append, so either the purge deletes
+    // these chunks or this sees the stamp.
+    multi.hexists(keys.run(runId), 'expiredAt');
+    const results = await multi.exec();
+    if (results?.[results.length - 1]?.[1] === 1) {
+      await purgeStreams([name]);
+      return;
+    }
+    const pipeline = redis.pipeline();
     for (const chunkId of chunkIds) {
       // Publish notification via Pub/Sub
       pipeline.publish(keys.channel(name), JSON.stringify({ type: 'chunk', chunkId }));
@@ -111,8 +124,9 @@ export async function createStreamer(options: {
      */
     async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
       // Await runId if it's a promise (ensures proper ordering)
-      await redis.sadd(keys.runStreams(await runId), name);
-      await appendChunks(name, [toBuffer(chunk)]);
+      const resolvedRunId = await runId;
+      await redis.sadd(keys.runStreams(resolvedRunId), name);
+      await appendChunks(resolvedRunId, name, [toBuffer(chunk)]);
     },
 
     /**
@@ -123,8 +137,9 @@ export async function createStreamer(options: {
       name: string,
       chunks: (string | Uint8Array)[]
     ): Promise<void> {
-      await redis.sadd(keys.runStreams(await runId), name);
-      await appendChunks(name, chunks.map(toBuffer));
+      const resolvedRunId = await runId;
+      await redis.sadd(keys.runStreams(resolvedRunId), name);
+      await appendChunks(resolvedRunId, name, chunks.map(toBuffer));
     },
 
     /**
@@ -454,7 +469,10 @@ export async function createStreamer(options: {
    * empty and done rather than as one still being written.
    */
   async function purgeRunStreams(runId: string): Promise<void> {
-    const names = await redis.smembers(keys.runStreams(runId));
+    await purgeStreams(await redis.smembers(keys.runStreams(runId)));
+  }
+
+  async function purgeStreams(names: string[]): Promise<void> {
     if (names.length === 0) return;
     const multi = redis.multi();
     for (const name of names) {
