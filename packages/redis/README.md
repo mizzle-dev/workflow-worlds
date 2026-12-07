@@ -64,7 +64,7 @@ interface RedisWorldConfig {
   idempotencyTtlMs?: number;   // Deduplication TTL (default: 60000)
 
   // Base URL for HTTP callbacks
-  // Default: http://localhost:${PORT}
+  // Default: process.env.WORKFLOW_SERVICE_URL ?? http://localhost:${PORT}
   baseUrl?: string;
 
   // Streamer settings
@@ -77,6 +77,7 @@ interface RedisWorldConfig {
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORKFLOW_REDIS_URI` | Redis connection string | `redis://localhost:6379` |
+| `WORKFLOW_SERVICE_URL` | Base URL for queue callbacks | `http://localhost:{PORT}` |
 | `PORT` | HTTP callback port for queue workers | `3000` |
 
 ## Architecture
@@ -202,7 +203,7 @@ export default definePlugin(() => {
 
 In a function, the World only adds jobs to the queue. The BullMQ workers that deliver jobs to `/.well-known/workflow/v1/flow` start when you call `world.start()`, and they stop when the process exits. A function exits after its request, so with no worker running, every run stays `pending`.
 
-Run a worker on a host that keeps a process alive, such as a container or a VM. Set `WORKFLOW_REDIS_URI` in both the deployed app and the worker, so that both use the same database. Set `baseUrl` to the URL of your deployed app:
+Run a worker on a host that keeps a process alive, such as a container or a VM. Set `WORKFLOW_REDIS_URI` in both the deployed app and the worker, so that both use the same database. Set `baseUrl`, or `WORKFLOW_SERVICE_URL`, to the URL of your deployed app:
 
 ```typescript
 import { createWorld } from '@workflow-worlds/redis';
