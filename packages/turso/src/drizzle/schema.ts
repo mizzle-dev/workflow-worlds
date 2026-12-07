@@ -178,6 +178,28 @@ export const fenceTripwire = sqliteTable(
 );
 
 // =============================================================================
+// Rate Limits
+// =============================================================================
+
+// One row per `experimental_rateLimit()` key, shared by every run: `tat_us` is
+// the key's next free slot, in microseconds.
+export const rateLimits = sqliteTable('workflow_rate_limits', {
+  key: text('key').primaryKey(),
+  tatUs: integer('tat_us').notNull(),
+});
+
+// Never holds a row. A reservation's batch inserts into it when the key no
+// longer holds the `tat_us` the reservation was decided from; the CHECK aborts
+// and rolls back the whole batch.
+export const rateTripwire = sqliteTable(
+  'workflow_rate_tripwire',
+  {
+    moved: integer('moved').notNull(),
+  },
+  (table) => [check('rate_tat_moved', sql`${table.moved} = 0`)]
+);
+
+// =============================================================================
 // Workflow Hooks
 // =============================================================================
 

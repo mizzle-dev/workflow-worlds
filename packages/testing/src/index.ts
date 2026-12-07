@@ -11,6 +11,7 @@
  * - **Event Sourcing**: Workflow 5 contract guards, resolveData='none', legacy/future compatibility
  * - **Slot Identity**: dense positional event IDs, concurrent appends, bump-and-report, lazy step start
  * - **Retention**: `$retention: '0'` purges a finished run's payloads, steps, events, hooks and streams
+ * - **Rate limits**: spec 10 `rate_created` / `rate_acquired` decisions, refusals and racing reservations
  *
  * ## Usage
  *
@@ -65,3 +66,6 @@ export type { Spec9StorageTestOptions, Spec9QueueTestOptions } from './spec9.js'
 
 export { retentionTests } from './retention.js';
 export type { RetentionTestOptions } from './retention.js';
+
+export { rateLimitTests } from './rate-limits.js';
+export type { RateLimitTestOptions } from './rate-limits.js';

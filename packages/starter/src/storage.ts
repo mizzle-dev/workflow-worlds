@@ -34,6 +34,7 @@ import {
   FIRST_EVENT_SLOT,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
@@ -79,6 +80,7 @@ import {
   supersededError,
   type Fence,
 } from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 
 // Monotonic ULID factory ensures IDs are always increasing
@@ -104,6 +106,8 @@ interface Store {
   hooks: Map<string, Hook>;
   hookIdsByToken: Map<string, string>;
   waits: Map<string, Wait>;
+  /** Each rate limit key's `tat` in microseconds: its next free slot. */
+  rateTat: Map<string, number>;
 }
 
 function entityKey(runId: string, id: string): string {
@@ -180,6 +184,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
     hooks: new Map(),
     hookIdsByToken: new Map(),
     waits: new Map(),
+    rateTat: new Map(),
   };
 
   function readSnapshot(runId: string): EventLogSnapshot | undefined {
@@ -503,6 +508,36 @@ export function createStorage(options: StorageOptions = {}): Storage {
     } as EventResult;
   }
 
+  /** A spec 10 rate write: the reservation and its event commit together. */
+  function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): EventResult {
+    const runId = currentRun.runId;
+    const callEvents = (store.events.get(runId) ?? []).filter(
+      (event) => event.correlationId === data.correlationId
+    );
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+    const tatUs = plan.kind === 'reserve' ? store.rateTat.get(plan.call.key) : undefined;
+    const { event: rate, reserved } = decideRateWrite(plan, tatUs, Date.now(), at);
+    if (reserved) store.rateTat.set(reserved.key, reserved.tatUs);
+    const event = append(runId, {
+      ...rate,
+      correlationId: data.correlationId,
+      specVersion,
+      createdAt: at,
+    });
+    return {
+      event: filterEvent(event, resolveData),
+      ...(skipped(runId, event, eventCount, resolveData) ?? {}),
+    } as EventResult;
+  }
+
   async function createEvent(
     runId: string | null,
     data: AnyEventRequest,
@@ -599,7 +634,9 @@ export function createStorage(options: StorageOptions = {}): Storage {
         const result =
           model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)
             ? appendStepOrWait9(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount)
-            : applyPerEntityEvent(currentRun, data, at, specVersion, resolveData, entityRD, params);
+            : isRateEventType(data.eventType)
+              ? appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount)
+              : applyPerEntityEvent(currentRun, data, at, specVersion, resolveData, entityRD, params);
         const allocated = (store.events.get(runId) ?? []).length - logBefore;
         if (fence9.kind === 'in-band' && allocated > 0) {
           store.seqInBand.set(runId, baseInBand + allocated);

@@ -86,8 +86,9 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
       : true);
 
   const inBandFence = declaresInBandFence(config, mongoUri);
+  // Rate limit writes are in-band, so they need the fence too.
   const capabilities = inBandFence
-    ? ({ inBandFence: true, maxConcurrency: true } as const)
+    ? ({ inBandFence: true, maxConcurrency: true, rateLimits: true } as const)
     : ({ maxConcurrency: true } as const);
 
   const client = getOrCreateClient(mongoUri);
@@ -148,7 +149,7 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
   const streams = async () => (await ensureInitialized()).streamer.streams;
 
   return {
-    specVersion: mintedSpecVersion(process.env, { inBandFence }),
+    specVersion: mintedSpecVersion(process.env, { inBandFence, rateLimits: inBandFence }),
     capabilities,
 
     // =========================================================================

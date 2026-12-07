@@ -13,6 +13,7 @@ import {
 } from '@workflow/errors';
 import {
   IN_BAND_SEQ_AT_RUN_CREATION,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type ValidQueueName,
 } from '@workflow/world';
@@ -702,18 +703,22 @@ describe('storage.ts spec 9 fence and single-orchestrator rules (simulated Redis
 });
 
 describe('index.ts capabilities and mintedSpecVersion', () => {
-  test('declares inBandFence and maxConcurrency, defaults to spec 9, respects WORKFLOW_SPEC_VERSION=8', () => {
+  test('declares inBandFence, maxConcurrency and rateLimits, defaults to spec 10, respects WORKFLOW_SPEC_VERSION', () => {
     const fake = createFakeRedis();
     const prev = process.env.WORKFLOW_SPEC_VERSION;
+    const capabilities = { inBandFence: true, maxConcurrency: true, rateLimits: true };
     try {
       delete process.env.WORKFLOW_SPEC_VERSION;
-      const world9 = createWorld({ client: fake.redis });
-      expect(world9.capabilities).toEqual({ inBandFence: true, maxConcurrency: true });
-      expect(world9.specVersion).toBe(SPEC9);
+      const world10 = createWorld({ client: fake.redis });
+      expect(world10.capabilities).toEqual(capabilities);
+      expect(world10.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
+
+      process.env.WORKFLOW_SPEC_VERSION = '9';
+      expect(createWorld({ client: fake.redis }).specVersion).toBe(SPEC9);
 
       process.env.WORKFLOW_SPEC_VERSION = '8';
       const world8 = createWorld({ client: fake.redis });
-      expect(world8.capabilities).toEqual({ inBandFence: true, maxConcurrency: true });
+      expect(world8.capabilities).toEqual(capabilities);
       expect(world8.specVersion).toBe(SPEC8);
     } finally {
       if (prev === undefined) delete process.env.WORKFLOW_SPEC_VERSION;
