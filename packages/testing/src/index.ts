@@ -12,6 +12,7 @@
  * - **Slot Identity**: dense positional event IDs, concurrent appends, bump-and-report, lazy step start
  * - **Retention**: `$retention: '0'` purges a finished run's payloads, steps, events, hooks and streams
  * - **Rate limits**: spec 10 `rate_created` / `rate_acquired` decisions, refusals and racing reservations
+ * - **Hook Capabilities**: hookRetention and hookForceClaim, for the capabilities a World declares
  *
  * ## Usage
  *
@@ -69,3 +70,6 @@ export type { RetentionTestOptions } from './retention.js';
 
 export { rateLimitTests } from './rate-limits.js';
 export type { RateLimitTestOptions } from './rate-limits.js';
+
+export { hookCapabilityTests } from './hook-capabilities.js';
+export type { HookCapabilityTestOptions } from './hook-capabilities.js';
