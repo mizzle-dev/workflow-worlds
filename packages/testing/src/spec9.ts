@@ -937,5 +937,55 @@ export function spec9QueueTests(options: Spec9QueueTestOptions) {
       await secondFinished;
       expect(deliveries).toBe(2);
     });
+
+    test('an empty idempotency key never dedupes a spec 9 send', async () => {
+      const delivered = new Set<string>();
+      let firstEntered!: () => void;
+      const firstInFlight = new Promise<void>((r) => {
+        firstEntered = r;
+      });
+      let releaseFirst!: () => void;
+      const firstCanLeave = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      let allDelivered!: () => void;
+      const threeDelivered = new Promise<void>((r) => {
+        allDelivered = r;
+      });
+
+      activeHandler = async (_msg, meta) => {
+        delivered.add(meta.messageId);
+        if (delivered.size === 1) {
+          firstEntered();
+          await firstCanLeave;
+        }
+        if (delivered.size === 3) allDelivered();
+        return undefined;
+      };
+
+      const stepPayload = {
+        runId: `wrun_empty_key_${Date.now()}`,
+        stepId: `step_empty_key_${Date.now()}`,
+        runSpecVersion: SPEC9,
+      };
+      const send = () =>
+        queue.queue('__wkf_workflow_empty_key' as ValidQueueName, stepPayload as any, {
+          idempotencyKey: '',
+        });
+
+      const first = await send();
+      await firstInFlight;
+      const whileLive = await send().finally(releaseFirst);
+      expect(whileLive.messageId).not.toBe(first.messageId);
+      // Let the first delivery's ack land before sending again.
+      await new Promise((r) => setTimeout(r, 80));
+      const afterAck = await send();
+      expect(new Set([first.messageId, whileLive.messageId, afterAck.messageId]).size).toBe(3);
+
+      await threeDelivered;
+      expect(delivered).toEqual(
+        new Set([first.messageId, whileLive.messageId, afterAck.messageId])
+      );
+    });
   });
 }

@@ -345,12 +345,13 @@ export function failureBackoffMs(cls: MessageClass, failures: number): number | 
 
 /**
  * Keyed sends on spec 9 dedupe while the first message lives (waiting, delayed,
- * being delivered or backing off); earlier runs keep a 5 s window.
+ * being delivered or backing off); earlier runs keep a 5 s window. An empty
+ * key is no key.
  */
 export function dedupeMode(
   cls: MessageClass,
   idempotencyKey: string | undefined
 ): 'none' | 'ttl-5s' | 'while-live' {
-  if (idempotencyKey === undefined) return 'none';
+  if (!idempotencyKey) return 'none';
   return cls.kind === 'legacy' ? 'ttl-5s' : 'while-live';
 }
