@@ -27,6 +27,7 @@ import type {
   ListWorkflowRunsParams,
   PaginatedResponse,
   ResolveData,
+  StartHook,
   Step,
   Storage,
   Wait,
@@ -49,6 +50,7 @@ import {
   isTerminalWorkflowRunStatus,
   purgesUserDataOnFinish,
   requiresNewerWorld,
+  slotToEventId,
   SPEC_VERSION_CURRENT,
   stripEventDataRefs,
   TERMINAL_STEP_STATUSES,
@@ -91,6 +93,13 @@ import {
   type Fence,
 } from './spec9.js';
 import { decideRateWrite, planRateWrite } from './spec10.js';
+import {
+  decideStartHookAdmission,
+  hookRetentionLimitMs,
+  refuseStartHookCreate,
+  startHookDecisionExpiresAt,
+  type StartHookDecision,
+} from './start-hook.js';
 import {
   serializeForRedis,
   deserializeFromRedis,
@@ -179,6 +188,7 @@ export async function createStorage(options: {
 }): Promise<{ storage: Storage }> {
   const { redis, config = {} } = options;
   const prefix = config.keyPrefix ?? 'workflow';
+  const retentionLimitMs = hookRetentionLimitMs(process.env.WORKFLOW_REDIS_HOOK_RETENTION_LIMIT_DAYS);
 
   // Key helpers
   const keys = {
@@ -208,6 +218,9 @@ export async function createStorage(options: {
     hookTokenPrefix: () => `${prefix}:hooks:token:`,
     hookToken: (token: string) => `${prefix}:hooks:token:${token}`,
     hooksIdxRun: (runId: string) => `${prefix}:hooks:idx:run:${runId}`,
+
+    // A start Hook candidate's decision (JSON StartHookDecision), by run id
+    startHookDecision: (runId: string) => `${prefix}:starthook:${runId}`,
 
     // Waits
     waitPrefix: (runId: string) => `${prefix}:waits:${runId}:`,
@@ -394,6 +407,12 @@ export async function createStorage(options: {
     ];
   }
 
+  /** A fenced run's in-band count starts at the creation's, set with its run_created. */
+  function inBandCountAtCreation(run: WorkflowRun): Op[] {
+    if (!isFencedRunModel(runModel(run.specVersion))) return [];
+    return [{ o: 'set', k: keys.eventsInBand(run.runId), v: String(IN_BAND_SEQ_AT_RUN_CREATION) }];
+  }
+
   function newStepOps(step: Step): Op[] {
     return [
       { o: 'hset', k: keys.step(step.runId, step.stepId), fields: fieldsOf(step) },
@@ -537,13 +556,131 @@ export async function createStorage(options: {
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
 
+  /**
+   * Admits a `start({ experimental_hook })` candidate on either creating
+   * write. Each attempt reads the decision, the run and the token holder,
+   * decides, and commits the verdict in one script whose guards re-check all
+   * three; a lost race decides again. Returns the candidate's run and its
+   * `run_created`.
+   */
+  async function admitStartHook(
+    path: 'run_created' | 'run_started',
+    startHook: StartHook,
+    run: WorkflowRun,
+    body: Record<string, unknown>
+  ): Promise<{ run: WorkflowRun; event: Event; allocated: 0 | 1 }> {
+    const { runId } = run;
+    const runKey = keys.run(runId);
+    const decisionKey = keys.startHookDecision(runId);
+    const tokenKey = keys.hookToken(startHook.token);
+    const expireDecision: Op = {
+      o: 'pexpireat',
+      k: decisionKey,
+      at: startHookDecisionExpiresAt(runId),
+    };
+    for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
+      const [recorded, runExists, holder] = await Promise.all([
+        redis.get(decisionKey),
+        redis.exists(runKey),
+        readTokenHolder(startHook.token),
+      ]);
+      const verdict = decideStartHookAdmission({
+        path,
+        runId,
+        startHook,
+        now: Date.now(),
+        retentionLimitMs,
+        state: {
+          recorded: recorded ? (JSON.parse(recorded) as StartHookDecision) : null,
+          runExists: runExists === 1,
+          holder,
+        },
+      });
+
+      if (verdict.kind === 'existing') {
+        const [stored, [event]] = await Promise.all([
+          readRun(runId),
+          readEvents(runId, [slotToEventId(FIRST_EVENT_SLOT)]),
+        ]);
+        if (!stored || !event) throw new WorkflowRunNotFoundError(runId);
+        return { run: stored, event, allocated: 0 };
+      }
+
+      if (verdict.kind === 'reject') {
+        const result = await commit(redis, {
+          guards: [
+            { t: 'absent', k: decisionKey },
+            { t: 'absent', k: runKey },
+            { t: 'key_eq', k: tokenKey, v: holder!.hookId },
+          ],
+          ops: [{ o: 'set', k: decisionKey, v: JSON.stringify(verdict.decision) }, expireDecision],
+        });
+        if (result.ok) throw verdict.error;
+        await lostRoundBackoff(attempt);
+        continue;
+      }
+
+      const admitted = { ...run, startHook: verdict.echo } as WorkflowRun;
+      const admittedBody = {
+        ...body,
+        eventData: { ...(body.eventData as object), startHook: verdict.echo },
+      };
+      const hook: Hook = {
+        ...verdict.hook,
+        ownerId: 'redis-owner',
+        projectId: 'redis-project',
+        environment: 'development',
+        createdAt: run.createdAt,
+        specVersion: run.specVersion,
+      };
+      const result = await commit(redis, {
+        guards: [
+          { t: 'absent', k: runKey },
+          { t: 'absent', k: keys.eventsSeq(runId) },
+          { t: 'absent', k: decisionKey },
+          { t: 'absent', k: tokenKey },
+        ],
+        ops: [
+          ...newRunOps(admitted),
+          ...inBandCountAtCreation(admitted),
+          { o: 'set', k: tokenKey, v: hook.hookId },
+          {
+            o: 'hset',
+            k: keys.hook(hook.hookId),
+            fields: fieldsOf({ ...hook, retainUntilMs: hook.tokenRetentionUntil?.getTime() }),
+          },
+          { o: 'sadd', k: keys.hooksIdxRun(runId), m: hook.hookId },
+          { o: 'set', k: decisionKey, v: JSON.stringify(verdict.decision) },
+          expireDecision,
+        ],
+        event: eventAppend(runId, admittedBody, body.correlationId as string | undefined),
+      });
+      if (result.ok) {
+        return {
+          run: admitted,
+          event: { ...admittedBody, runId, eventId: result.eventId! } as Event,
+          allocated: 1,
+        };
+      }
+      await lostRoundBackoff(attempt);
+    }
+    throw new WorkflowWorldError(
+      `Could not admit the start Hook of run "${runId}" after ${HOOK_CLAIM_MAX_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
+  }
+
   async function createRunEvent(
     runId: string | null,
     data: Extract<AnyEventRequest, { eventType: 'run_created' }>,
-    resolveData: EventsResolveData
+    resolveData: EventsResolveData,
+    path: 'run_created' | 'run_started' = 'run_created'
   ): Promise<EventResult> {
     const effectiveRunId = runId || `wrun_${generateUlid()}`;
-    if (runId) {
+    const { startHook } = data.eventData;
+    // A start Hook candidate's age is judged by its admission, which refuses
+    // it with a code that stops the queued copy retrying.
+    if (runId && !startHook) {
       const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
       if (validationError) {
         throw new WorkflowWorldError(validationError, { status: 400 });
@@ -580,18 +717,15 @@ export async function createStorage(options: {
       specVersion,
       createdAt: now,
     };
-    const ops: Op[] = [
-      ...newRunOps(run),
-      ...(isFencedRunModel(runModel(specVersion))
-        ? [
-            {
-              o: 'set' as const,
-              k: keys.eventsInBand(effectiveRunId),
-              v: String(IN_BAND_SEQ_AT_RUN_CREATION),
-            },
-          ]
-        : []),
-    ];
+    if (startHook) {
+      const admitted = await admitStartHook(path, startHook, run, body);
+      return {
+        event: filterEvent(admitted.event, resolveData),
+        run: filterRun(admitted.run, entityResolveData(resolveData)),
+        allocated: admitted.allocated,
+      };
+    }
+    const ops: Op[] = [...newRunOps(run), ...inBandCountAtCreation(run)];
     const result = await commit(redis, {
       guards: [
         { t: 'absent', k: keys.run(effectiveRunId) },
@@ -957,7 +1091,9 @@ export async function createStorage(options: {
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
         const refusal = resilientStartRefusal(runId, specVersion, fence);
         if (refusal) throw refusal;
-        const validationError = validateUlidTimestamp(runId, 'wrun_');
+        // A start Hook candidate's age is judged by its admission, which
+        // refuses it with a code that stops the queued copy retrying.
+        const validationError = !startData.startHook && validateUlidTimestamp(runId, 'wrun_');
         if (validationError) {
           throw new WorkflowWorldError(validationError, { status: 400 });
         }
@@ -981,71 +1117,88 @@ export async function createStorage(options: {
           allowReservedAttributes: startData.allowReservedAttributes,
           encryptionPublicKey: startData.encryptionPublicKey,
         };
-        const run = {
-          runId,
-          deploymentId: startData.deploymentId,
-          workflowName: startData.workflowName,
-          status: 'running',
-          specVersion,
-          input: startData.input,
-          executionContext: startData.executionContext,
-          attributes: startData.attributes ?? {},
-          createdAt: now,
-          updatedAt: at,
-          startedAt: at,
-        } as WorkflowRun;
-        const createdBody = {
-          eventType: 'run_created',
-          eventData: createdEventData,
-          specVersion,
-          createdAt: at,
-        };
-        const startedBody = {
-          eventType: 'run_started',
-          specVersion,
-          createdAt: at,
-        };
-        const fencePlan = fencePlanFor(runId, fence9);
-        const ops: Op[] = [...newRunOps(run)];
-        // Out of band, the script does not touch the count. Seed it the way
-        // run_created does. In band, the script sets a missing count to the
-        // creation value and then advances it for run_started only.
-        if (fenced && !fencePlan) {
-          ops.push({
-            o: 'set',
-            k: keys.eventsInBand(runId),
-            v: String(IN_BAND_SEQ_AT_RUN_CREATION),
-          });
-        }
-        const result = await commit(redis, {
-          guards: [
-            { t: 'absent', k: keys.run(runId) },
-            { t: 'absent', k: keys.eventsSeq(runId) },
-          ],
-          ops,
-          events: [
-            { ...eventAppend(runId, createdBody), band: false },
-            eventAppend(runId, startedBody),
-          ],
-          fence: fencePlan,
-        });
-        if (!result.ok) {
-          if ('superseded' in result) {
-            throw supersededError(runId, fencePlan!.expected, result.superseded);
+        if (startData.startHook) {
+          // A start Hook candidate's admission commits its run and run_created
+          // on their own, since its decision is final; the start is the ordinary
+          // one below.
+          await createRunEvent(
+            runId,
+            {
+              eventType: 'run_created',
+              specVersion,
+              eventData: { ...createdEventData, startHook: startData.startHook },
+            },
+            resolveData,
+            'run_started'
+          );
+          currentRun = await readRun(runId);
+        } else {
+          const run = {
+            runId,
+            deploymentId: startData.deploymentId,
+            workflowName: startData.workflowName,
+            status: 'running',
+            specVersion,
+            input: startData.input,
+            executionContext: startData.executionContext,
+            attributes: startData.attributes ?? {},
+            createdAt: now,
+            updatedAt: at,
+            startedAt: at,
+          } as WorkflowRun;
+          const createdBody = {
+            eventType: 'run_created',
+            eventData: createdEventData,
+            specVersion,
+            createdAt: at,
+          };
+          const startedBody = {
+            eventType: 'run_started',
+            specVersion,
+            createdAt: at,
+          };
+          const fencePlan = fencePlanFor(runId, fence9);
+          const ops: Op[] = [...newRunOps(run)];
+          // Out of band, the script does not touch the count. Seed it the way
+          // run_created does. In band, the script sets a missing count to the
+          // creation value and then advances it for run_started only.
+          if (fenced && !fencePlan) {
+            ops.push({
+              o: 'set',
+              k: keys.eventsInBand(runId),
+              v: String(IN_BAND_SEQ_AT_RUN_CREATION),
+            });
           }
-          // The run appeared between the read and this script. Decide again.
-          throw new Retry();
+          const result = await commit(redis, {
+            guards: [
+              { t: 'absent', k: keys.run(runId) },
+              { t: 'absent', k: keys.eventsSeq(runId) },
+            ],
+            ops,
+            events: [
+              { ...eventAppend(runId, createdBody), band: false },
+              eventAppend(runId, startedBody),
+            ],
+            fence: fencePlan,
+          });
+          if (!result.ok) {
+            if ('superseded' in result) {
+              throw supersededError(runId, fencePlan!.expected, result.superseded);
+            }
+            // The run appeared between the read and this script. Decide again.
+            throw new Retry();
+          }
+          const event = { ...startedBody, runId, eventId: result.eventId! } as Event;
+          const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
+          // Creation is synthesized for the missing run; allocated counts only
+          // the run_started this request appended (matches starter).
+          return {
+            event: filterEvent(event, resolveData),
+            run: filterRun(run, entityRD),
+            allocated: 1,
+            ...(skipped ?? {}),
+          } as EventResult;
         }
-        const event = { ...startedBody, runId, eventId: result.eventId! } as Event;
-        const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
-        // Creation is synthesized for the missing run; allocated counts only
-        // the run_started this request appended (matches starter).
-        return {
-          event: filterEvent(event, resolveData),
-          run: filterRun(run, entityRD),
-          allocated: 1,
-          ...(skipped ?? {}),
-        } as EventResult;
       }
     }
 
@@ -1507,6 +1660,7 @@ export async function createStorage(options: {
       // =======================================================================
       case 'hook_created': {
         const hookId = data.correlationId;
+        refuseStartHookCreate(runId, hookId);
         const { token } = data.eventData;
         const tokenKey = keys.hookToken(token);
         // A replay whose hook another run has since taken over must not take

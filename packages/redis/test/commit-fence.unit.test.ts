@@ -803,6 +803,7 @@ describe('index.ts capabilities and mintedSpecVersion', () => {
       rateLimits: true,
       hookRetention: { active: true },
       hookForceClaim: true,
+      atomicStartHook: { active: true },
     };
     const worlds: Array<ReturnType<typeof createWorld>> = [];
     try {
