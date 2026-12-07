@@ -5,13 +5,19 @@
 
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { Admin, MongoClient } from 'mongodb';
-import { WorkflowWorldError } from '@workflow/errors';
+import {
+  HookNotFoundError,
+  START_HOOK_ADMISSION_DISABLED,
+  WorkflowRunNotFoundError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 import {
   IN_BAND_SEQ_AT_RUN_CREATION,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
+import { ulid } from 'ulid';
 import { createWorld, declaresInBandFence } from '../dist/index.js';
 import { createStorage } from '../dist/storage.js';
 
@@ -115,6 +121,7 @@ describe('declaresInBandFence', () => {
         rateLimits: true,
         hookRetention: { active: true },
         hookForceClaim: true,
+        atomicStartHook: { active: true },
       });
       expect(fenced.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 
@@ -226,6 +233,49 @@ describe('standalone fail-closed refusal and spec 8 compatibility', () => {
     }
   });
 
+  test('refuses a start Hook with START_HOOK_ADMISSION_DISABLED when hello reports standalone, and writes nothing', async () => {
+    const uri = process.env.WORKFLOW_MONGODB_URI!;
+    const dbName = `test-standalone-start-hook-${Date.now()}`;
+    const client = new MongoClient(uri);
+    await client.connect();
+
+    try {
+      vi.spyOn(Admin.prototype, 'command').mockResolvedValueOnce({ ok: 1, isWritablePrimary: true });
+      const { storage } = await createStorage({ client, databaseName: dbName, inBandFence: true });
+      vi.restoreAllMocks();
+
+      const token = `standalone-start-hook-${Date.now()}`;
+      const eventData = {
+        deploymentId: 'dpl_standalone',
+        workflowName: 'standalone-start-hook',
+        input: new Uint8Array([1]),
+        startHook: { token },
+      };
+      for (const specVersion of [SPEC_VERSION_CURRENT, SPEC_VERSION_SINGLE_ORCHESTRATOR]) {
+        const runId = `wrun_${ulid()}`;
+        const refusals = [
+          await storage.events
+            .create(runId, { eventType: 'run_created', specVersion, eventData })
+            .catch((err) => err),
+          await storage.events
+            .create(runId, { eventType: 'run_started', specVersion, eventData })
+            .catch((err) => err),
+        ];
+        for (const err of refusals) {
+          expect(WorkflowWorldError.is(err)).toBe(true);
+          expect(err.code).toBe(START_HOOK_ADMISSION_DISABLED);
+        }
+        const missing = await storage.runs.get(runId).catch((err) => err);
+        expect(WorkflowRunNotFoundError.is(missing)).toBe(true);
+      }
+      const hook = await storage.hooks.getByToken(token).catch((err) => err);
+      expect(HookNotFoundError.is(hook)).toBe(true);
+    } finally {
+      await client.db(dbName).dropDatabase().catch(() => {});
+      await client.close();
+    }
+  });
+
   test('real standalone mongod creates spec 8 runs by default and fails closed when inBandFence is forced', async (ctx) => {
     const uri = process.env.WORKFLOW_MONGODB_URI!;
     if (!(await isStandalone(uri))) {
@@ -274,6 +324,7 @@ describe('standalone fail-closed refusal and spec 8 compatibility', () => {
         rateLimits: true,
         hookRetention: { active: true },
         hookForceClaim: true,
+        atomicStartHook: { active: true },
       });
       expect(forcedWorld.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 

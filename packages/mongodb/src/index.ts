@@ -87,7 +87,7 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
       : true);
 
   const inBandFence = declaresInBandFence(config, mongoUri);
-  // Rate limits and force claim both need multi-document transactions (a replica set or sharded cluster).
+  // Rate limits, force claim and start Hook admission all need multi-document transactions (a replica set or sharded cluster).
   const capabilities = inBandFence
     ? ({
         inBandFence: true,
@@ -95,6 +95,7 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
         rateLimits: true,
         hookRetention: { active: true },
         hookForceClaim: true,
+        atomicStartHook: { active: true },
       } as const)
     : ({ maxConcurrency: true, hookRetention: { active: true } } as const);
 
