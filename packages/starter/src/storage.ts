@@ -53,6 +53,7 @@ import {
   type GetStepParams,
   type GetWorkflowRunParams,
   type Hook,
+  type StartHook,
   type ListEventsByCorrelationIdParams,
   type ListEventsParams,
   type ListHooksParams,
@@ -66,6 +67,13 @@ import {
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
+import {
+  decideStartHookAdmission,
+  hookRetentionLimitMs,
+  refuseStartHookCreate,
+  type StartHookDecision,
+  type StartHookEcho,
+} from './start-hook.js';
 
 // Monotonic ULID factory ensures IDs are always increasing
 const generateUlid = monotonicFactory();
@@ -87,6 +95,8 @@ interface Store {
   events: Map<string, Event[]>;
   hooks: Map<string, StoredHook>;
   hookIdsByToken: Map<string, string>;
+  /** Each `start({ experimental_hook })` candidate's decision, by run id. */
+  startHookDecisions: Map<string, StartHookDecision>;
   waits: Map<string, Wait>;
 }
 
@@ -166,12 +176,14 @@ function page<T>(
  * TODO: Replace the in-memory Maps with your database client.
  */
 export function createStorage(): Storage {
+  const retentionLimitMs = hookRetentionLimitMs(process.env.WORKFLOW_STARTER_HOOK_RETENTION_LIMIT_DAYS);
   const store: Store = {
     runs: new Map(),
     steps: new Map(),
     events: new Map(),
     hooks: new Map(),
     hookIdsByToken: new Map(),
+    startHookDecisions: new Map(),
     waits: new Map(),
   };
 
@@ -306,7 +318,8 @@ export function createStorage(): Storage {
     },
     specVersion: number,
     correlationId: string | undefined,
-    now: Date
+    now: Date,
+    startHook?: StartHookEcho
   ): { run: WorkflowRun; event: Event } {
     validateAttributeChanges(
       Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
@@ -324,6 +337,7 @@ export function createStorage(): Storage {
       executionContext: eventData.executionContext,
       input: eventData.input,
       attributes: eventData.attributes ?? {},
+      ...(startHook && { startHook }),
       createdAt: now,
       updatedAt: now,
     } as WorkflowRun;
@@ -331,11 +345,62 @@ export function createStorage(): Storage {
     const event = append(runId, {
       eventType: 'run_created',
       correlationId,
-      eventData,
+      eventData: startHook ? { ...eventData, startHook } : eventData,
       specVersion,
       createdAt: now,
     });
     return { run, event };
+  }
+
+  type RunInput = Parameters<typeof createRun>[1] & { startHook?: StartHook };
+
+  /**
+   * Admits a `start({ experimental_hook })` candidate on either creating write.
+   * Synchronous, so the read, the decision and the writes are one critical
+   * section. Returns the candidate's run and its `run_created`.
+   */
+  function admitStartHook(
+    runId: string,
+    path: 'run_created' | 'run_started',
+    { startHook, ...runInput }: RunInput & { startHook: StartHook },
+    specVersion: number,
+    correlationId: string | undefined,
+    now: Date
+  ): { run: WorkflowRun; event: Event } {
+    const verdict = decideStartHookAdmission({
+      path,
+      runId,
+      startHook,
+      now: now.getTime(),
+      retentionLimitMs,
+      state: {
+        recorded: store.startHookDecisions.get(runId) ?? null,
+        runExists: store.runs.has(runId),
+        holder: readTokenHolder(startHook.token, now),
+      },
+    });
+    if (verdict.kind === 'reject') {
+      store.startHookDecisions.set(runId, verdict.decision);
+      throw verdict.error;
+    }
+    if (verdict.kind === 'existing') {
+      const run = store.runs.get(runId);
+      const event = store.events.get(runId)?.[0];
+      if (!run || !event) throw new WorkflowRunNotFoundError(runId);
+      return { run, event };
+    }
+    const created = createRun(runId, runInput, specVersion, correlationId, now, verdict.echo);
+    store.startHookDecisions.set(runId, verdict.decision);
+    store.hooks.set(verdict.hook.hookId, {
+      ...verdict.hook,
+      ownerId: 'starter-owner',
+      projectId: 'starter-project',
+      environment: 'development',
+      createdAt: now,
+      specVersion,
+    });
+    store.hookIdsByToken.set(startHook.token, verdict.hook.hookId);
+    return created;
   }
 
   async function createEvent(
@@ -350,7 +415,9 @@ export function createStorage(): Storage {
 
     if (data.eventType === 'run_created') {
       const effectiveRunId = runId || `wrun_${generateUlid()}`;
-      if (runId) {
+      // A start Hook candidate's age is judged by its admission, which
+      // refuses it with a code that stops the queued copy retrying.
+      if (runId && !data.eventData.startHook) {
         const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
         if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
       }
@@ -359,7 +426,16 @@ export function createStorage(): Storage {
         dynamicWorkflowCodeRef: _dynamicWorkflowCodeRef,
         ...eventData
       } = data.eventData;
-      const { run, event } = createRun(effectiveRunId, eventData, specVersion, data.correlationId, now);
+      const { run, event } = eventData.startHook
+        ? admitStartHook(
+            effectiveRunId,
+            'run_created',
+            { ...eventData, startHook: eventData.startHook },
+            specVersion,
+            data.correlationId,
+            now
+          )
+        : createRun(effectiveRunId, eventData, specVersion, data.correlationId, now);
       return { event: filterEvent(event, resolveData), run: filterRun(run, entityRD) };
     }
 
@@ -380,21 +456,27 @@ export function createStorage(): Storage {
     if (data.eventType === 'run_started' && !store.runs.has(runId) && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
-        createRun(
-          runId,
-          {
-            deploymentId: startData.deploymentId,
-            workflowName: startData.workflowName,
-            input: startData.input,
-            executionContext: startData.executionContext,
-            attributes: startData.attributes,
-            allowReservedAttributes: startData.allowReservedAttributes,
-            encryptionPublicKey: startData.encryptionPublicKey,
-          },
-          specVersion,
-          undefined,
-          now
-        );
+        const runInput = {
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes,
+          allowReservedAttributes: startData.allowReservedAttributes,
+          encryptionPublicKey: startData.encryptionPublicKey,
+        };
+        if (startData.startHook) {
+          admitStartHook(
+            runId,
+            'run_started',
+            { ...runInput, startHook: startData.startHook },
+            specVersion,
+            undefined,
+            now
+          );
+        } else {
+          createRun(runId, runInput, specVersion, undefined, now);
+        }
       }
     }
 
@@ -669,6 +751,7 @@ export function createStorage(): Storage {
       // =======================================================================
       case 'hook_created': {
         const hookId = data.correlationId;
+        refuseStartHookCreate(runId, hookId);
         const { token } = data.eventData;
         const decision = decideHookCreate(
           { runId, hookId, force: data.eventData.force === true },
