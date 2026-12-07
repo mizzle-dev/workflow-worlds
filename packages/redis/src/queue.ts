@@ -48,16 +48,30 @@ const GATE_RETRY_JITTER_MS = 50;
 const SPEC9_MAX_ATTEMPTS = 48;
 const WORKER_MAX_STALLED_COUNT = 10;
 
-const RELEASE_GATE_SCRIPT = `
+/** Release the per-run gate only when this delivery still holds it. */
+export const RELEASE_GATE_SCRIPT = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('DEL', KEYS[1])
 end
 return 0
 `;
 
-const RENEW_GATE_SCRIPT = `
+/** Renew the per-run gate lease only when this delivery still holds it. */
+export const RENEW_GATE_SCRIPT = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
   return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+`;
+
+/**
+ * Drop delivery/handoff counts only when this delivery still owns the message.
+ * A stale delivery that lost the message must not wipe a newer delivery's
+ * counters (otherwise the next attempt reports 1 instead of continuing).
+ */
+export const CLEAR_COUNTS_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
 end
 return 0
 `;
@@ -150,6 +164,8 @@ export async function createQueue(options: {
 
   const deliveryCountKey = (jobId: string) => `${prefix}:q:dc:${jobId}`;
   const handoffCountKey = (jobId: string) => `${prefix}:q:ho:${jobId}`;
+  /** Current delivery owner for a message; used so a stale ack cannot wipe counts. */
+  const ownerKey = (jobId: string) => `${prefix}:q:own:${jobId}`;
   const gateKey = (runId: string) => `${prefix}:q:gate:${runId}`;
 
   // BullMQ connection - requires maxRetriesPerRequest: null
@@ -184,6 +200,10 @@ export async function createQueue(options: {
     return async (job: Job<JobData>, token?: string) => {
       const client = await getRedisClient();
       const jobId = job.id ?? `msg_${generateUlid()}`;
+      // One token per processor invocation. The job ID is stable across
+      // redeliveries, so using it as the gate/owner value let a stale
+      // delivery release the gate or wipe counts that a newer delivery held.
+      const deliveryToken = generateUlid();
       const cls = job.data.cls ?? classifyMessage(parseQueueMessage(job.data.payload));
       const gateRunId = cls.kind === 'orchestrator9' ? cls.runId : undefined;
 
@@ -197,16 +217,33 @@ export async function createQueue(options: {
         }
         if (gateHeld && gateRunId !== undefined) {
           gateHeld = false;
-          await client.eval(RELEASE_GATE_SCRIPT, 1, gateKey(gateRunId), jobId).catch((err) => {
-            debug(`Gate release failed for run ${gateRunId}:`, err);
-          });
+          await client
+            .eval(RELEASE_GATE_SCRIPT, 1, gateKey(gateRunId), deliveryToken)
+            .catch((err) => {
+              debug(`Gate release failed for run ${gateRunId}:`, err);
+            });
         }
+      };
+
+      const clearCountsIfOwner = async () => {
+        await client
+          .eval(
+            CLEAR_COUNTS_IF_OWNER_SCRIPT,
+            3,
+            ownerKey(jobId),
+            deliveryCountKey(jobId),
+            handoffCountKey(jobId),
+            deliveryToken
+          )
+          .catch((err) => {
+            debug(`Count cleanup failed for job ${jobId}:`, err);
+          });
       };
 
       // Per-run gate for spec 9 orchestrator messages, acquired before counting delivery.
       if (gateRunId !== undefined) {
         const gKey = gateKey(gateRunId);
-        const acquired = await client.set(gKey, jobId, 'PX', GATE_LEASE_MS, 'NX');
+        const acquired = await client.set(gKey, deliveryToken, 'PX', GATE_LEASE_MS, 'NX');
         if (acquired !== 'OK') {
           const delayMs = GATE_RETRY_BASE_MS + Math.floor(Math.random() * GATE_RETRY_JITTER_MS);
           await job.moveToDelayed(Date.now() + delayMs, token);
@@ -215,7 +252,7 @@ export async function createQueue(options: {
         gateHeld = true;
         renewTimer = setInterval(() => {
           void client
-            .eval(RENEW_GATE_SCRIPT, 1, gKey, jobId, String(GATE_LEASE_MS))
+            .eval(RENEW_GATE_SCRIPT, 1, gKey, deliveryToken, String(GATE_LEASE_MS))
             .catch((err) => {
               debug(`Gate renewal failed for run ${gateRunId}:`, err);
             });
@@ -225,8 +262,12 @@ export async function createQueue(options: {
 
       const dcKey = deliveryCountKey(jobId);
       const hoKey = handoffCountKey(jobId);
+      const ownKey = ownerKey(jobId);
 
       try {
+        // Claim ownership before counting so a later delivery can supersede us.
+        await client.set(ownKey, deliveryToken);
+        await client.expire(ownKey, COUNT_TTL_SECONDS);
         const deliveryCount = await client.incr(dcKey);
         await client.expire(dcKey, COUNT_TTL_SECONDS);
         const rawHandoffs = await client.get(hoKey);
@@ -278,7 +319,7 @@ export async function createQueue(options: {
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
-          await client.del(dcKey, hoKey);
+          await clearCountsIfOwner();
           return;
         }
 
@@ -463,9 +504,13 @@ export async function createQueue(options: {
     });
 
     workflowWorker.on('failed', (job) => {
+      // Final failure: no further deliveries. Drop leftover counters and the
+      // owner marker. A stale in-flight delivery cannot revive the job.
       if (job?.id && typeof job.finishedOn === 'number') {
         void getRedisClient()
-          .then((client) => client.del(deliveryCountKey(job.id!), handoffCountKey(job.id!)))
+          .then((client) =>
+            client.del(deliveryCountKey(job.id!), handoffCountKey(job.id!), ownerKey(job.id!))
+          )
           .catch((err) => debug('Failed to clean up job counts:', err));
       }
     });

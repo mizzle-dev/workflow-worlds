@@ -722,6 +722,94 @@ describe('index.ts capabilities and mintedSpecVersion', () => {
   });
 });
 
+describe('queue.ts per-delivery gate and count ownership', () => {
+  /**
+   * Minimal Redis string store that runs the three ownership scripts. A
+   * regression here is the same bug Opus found: gate and count cleanup keyed
+   * by the stable job ID, so a stale delivery releases a newer delivery's
+   * gate and wipes its deliveryCount.
+   */
+  function createScriptRedis() {
+    const strings = new Map<string, string>();
+    const run = (script: string, keys: string[], argv: string[]): number => {
+      const get = (k: string) => strings.get(k);
+      const del = (...ks: string[]) => {
+        let n = 0;
+        for (const k of ks) {
+          if (strings.delete(k)) n += 1;
+        }
+        return n;
+      };
+      if (script.includes('PEXPIRE')) {
+        return get(keys[0]) === argv[0] ? 1 : 0;
+      }
+      if (script.includes('KEYS[1], KEYS[2], KEYS[3]')) {
+        return get(keys[0]) === argv[0] ? del(keys[0], keys[1], keys[2]) : 0;
+      }
+      return get(keys[0]) === argv[0] ? del(keys[0]) : 0;
+    };
+    return {
+      set: (k: string, v: string) => {
+        strings.set(k, v);
+      },
+      get: (k: string) => strings.get(k),
+      incr: (k: string) => {
+        const next = String(Number(strings.get(k) ?? '0') + 1);
+        strings.set(k, next);
+        return Number(next);
+      },
+      eval: (script: string, _n: number, ...args: string[]) => {
+        // Mirror ioredis eval(script, numKeys, key1..keyN, arg1..)
+        const numKeys = _n;
+        return run(script, args.slice(0, numKeys), args.slice(numKeys));
+      },
+    };
+  }
+
+  test('stale delivery cannot release a newer delivery gate or wipe its counts', async () => {
+    const {
+      RELEASE_GATE_SCRIPT,
+      RENEW_GATE_SCRIPT,
+      CLEAR_COUNTS_IF_OWNER_SCRIPT,
+    } = await import('../src/queue.js');
+    const redis = createScriptRedis();
+    const gateKey = 'workflow:q:gate:wrun_1';
+    const ownKey = 'workflow:q:own:msg_1';
+    const dcKey = 'workflow:q:dc:msg_1';
+    const hoKey = 'workflow:q:ho:msg_1';
+
+    // Delivery A acquires the gate and counts the first attempt.
+    const tokenA = 'tok_A';
+    redis.set(gateKey, tokenA);
+    redis.set(ownKey, tokenA);
+    expect(redis.incr(dcKey)).toBe(1);
+
+    // Delivery B redelivers after A's lease expires; same job id, new token.
+    const tokenB = 'tok_B';
+    redis.set(gateKey, tokenB);
+    redis.set(ownKey, tokenB);
+    expect(redis.incr(dcKey)).toBe(2);
+
+    // Stale A finishes: must not free B's gate or drop B's counts.
+    expect(redis.eval(RELEASE_GATE_SCRIPT, 1, gateKey, tokenA)).toBe(0);
+    expect(redis.get(gateKey)).toBe(tokenB);
+    expect(redis.eval(RENEW_GATE_SCRIPT, 1, gateKey, tokenA, '30000')).toBe(0);
+    expect(redis.eval(CLEAR_COUNTS_IF_OWNER_SCRIPT, 3, ownKey, dcKey, hoKey, tokenA)).toBe(0);
+    expect(redis.get(dcKey)).toBe('2');
+    expect(redis.get(ownKey)).toBe(tokenB);
+
+    // B still owns the gate and can renew, then clear counts on ack.
+    // hoKey was never written, so DEL removes ownKey + dcKey only (2 keys).
+    expect(redis.eval(RENEW_GATE_SCRIPT, 1, gateKey, tokenB, '30000')).toBe(1);
+    expect(redis.eval(CLEAR_COUNTS_IF_OWNER_SCRIPT, 3, ownKey, dcKey, hoKey, tokenB)).toBe(2);
+    expect(redis.get(gateKey)).toBe(tokenB);
+    expect(redis.get(dcKey)).toBeUndefined();
+    expect(redis.get(ownKey)).toBeUndefined();
+    expect(redis.eval(RELEASE_GATE_SCRIPT, 1, gateKey, tokenB)).toBe(1);
+    expect(redis.get(gateKey)).toBeUndefined();
+  });
+});
+
 describe('queue.ts createQueueHandler headers and timeout normalization', () => {
   test('passes deliveryCount from header (or attempt fallback) and normalizes timeoutSeconds', async () => {
     const { createQueue } = await import('../src/queue.js');
