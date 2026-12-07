@@ -19,7 +19,6 @@ import {
 import { ulid } from 'ulid';
 
 export interface AtomicStartHookTestOptions {
-  /** Describe-block name, usually the World's name. */
   name: string;
   /** Factory for the storage under test. Called once for the suite. */
   createStorage: () => Promise<{ storage: Storage }>;
@@ -29,7 +28,6 @@ export interface AtomicStartHookTestOptions {
    * for a World that cannot have two instances over one store.
    */
   createSecondStorage?: () => Promise<{ storage: Storage }>;
-  /** The capabilities the World under test declares. */
   capabilities: () => WorldCapabilities | undefined;
   /**
    * Whether the World compares hook retention against `Date.now()`, so the
