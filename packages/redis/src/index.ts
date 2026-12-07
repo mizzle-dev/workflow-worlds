@@ -137,6 +137,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
 
   return {
     specVersion: mintedSpecVersion(),
+    capabilities: { hookRetention: { active: true }, hookForceClaim: true },
 
     // =========================================================================
     // STORAGE

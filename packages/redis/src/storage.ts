@@ -56,6 +56,7 @@ import {
 } from '@workflow/world';
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -65,6 +66,7 @@ import {
 } from '@workflow/errors';
 import type { Redis } from 'ioredis';
 import { commit, type EventAppend, type Guard, type Op } from './commit.js';
+import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
 import {
   serializeForRedis,
   deserializeFromRedis,
@@ -129,6 +131,17 @@ function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Even
   return stripEventDataRefs(event, resolveData);
 }
 
+/**
+ * A hook as its hash reads back. `retainUntilMs` is `tokenRetentionUntil` in
+ * epoch ms, for the terminal sweep's Lua; it is not a Hook field.
+ */
+function parseHook(fields: Record<string, string> | null): Hook | null {
+  const stored = deserializeFromRedis<Hook & { retainUntilMs?: number }>(fields);
+  if (!stored) return null;
+  const { retainUntilMs: _retainUntilMs, ...hook } = stored;
+  return hook;
+}
+
 /** Hash fields for an entity; `undefined` fields are left out. */
 function fieldsOf(entity: object): string[] {
   return Object.entries(serializeForRedis(entity as Record<string, unknown>)).flat();
@@ -190,7 +203,7 @@ export async function createStorage(options: {
 
   const readStep = (runId: string, stepId: string) =>
     readHash<Step>(keys.step(runId, stepId));
-  const readHook = (hookId: string) => readHash<Hook>(keys.hook(hookId));
+  const readHook = async (hookId: string) => parseHook(await redis.hgetall(keys.hook(hookId)));
   const readWait = (runId: string, waitId: string) =>
     readHash<Wait>(keys.wait(runId, waitId));
 
@@ -229,11 +242,12 @@ export async function createStorage(options: {
 
   /**
    * Commits a plan, or throws {@link Retry} when a guard no longer holds.
-   * Returns the committed event when the plan appended one.
+   * Returns the last committed event, described by `eventBody`, when the plan
+   * appended one.
    */
   async function commitOrRetry(
     runId: string,
-    plan: { guards: Guard[]; ops: Op[]; event?: EventAppend },
+    plan: Parameters<typeof commit>[1],
     eventBody?: Record<string, unknown>
   ): Promise<Event | undefined> {
     const result = await commit(redis, plan);
@@ -268,6 +282,43 @@ export async function createStorage(options: {
       cursor: null,
       hasMore: false,
     };
+  }
+
+  /** The hook holding `token`, or null. An expired retained hook's keys are gone. */
+  async function readTokenHolder(token: string): Promise<TokenHolder | null> {
+    const hookId = await redis.get(keys.hookToken(token));
+    const hook = hookId ? await readHook(hookId) : null;
+    if (!hook) return null;
+    const run = await readRun(hook.runId);
+    return {
+      runId: hook.runId,
+      hookId: hook.hookId,
+      run: {
+        live: run !== null && !isTerminalWorkflowRunStatus(run.status),
+        status: run?.status,
+        specVersion: run?.specVersion,
+        workflowName: run?.workflowName,
+        deploymentId: run?.deploymentId,
+      },
+    };
+  }
+
+  /**
+   * Refuses a delivery to a hook that is gone or whose run has ended. A hook a
+   * takeover disposed names its claimer in its own `hook_disposed`, and the
+   * refusal names whoever holds the token now, the end of the chain.
+   */
+  async function refuseReceive(runId: string, hookId: string, token?: string): Promise<never> {
+    const ids = await redis.zrange(keys.eventsCorrelation(runId, hookId), 0, -1);
+    const by = forceClaimedBy(await readEvents(runId, ids));
+    if (!by) throw new HookNotFoundError(hookId);
+    const claimedToken = token ?? by.token ?? '';
+    const holder = await readTokenHolder(claimedToken);
+    throw new HookForceClaimedError(
+      claimedToken,
+      holder?.runId ?? by.runId,
+      holder?.hookId ?? by.hookId
+    );
   }
 
   function runStatusOps(run: WorkflowRun, nextStatus: string): Op[] {
@@ -855,28 +906,36 @@ export async function createStorage(options: {
       case 'hook_created': {
         const hookId = data.correlationId;
         const { token } = data.eventData;
-        const owner = await redis.get(keys.hookToken(token));
-        if (owner) {
-          const ownerHook = await readHook(owner);
-          if (owner === hookId && ownerHook?.runId === runId) {
-            throw new EntityConflictError(`Hook "${hookId}" already created`);
-          }
+        const tokenKey = keys.hookToken(token);
+        const holder = await readTokenHolder(token);
+        const decision = decideHookCreate(
+          { runId, hookId, force: data.eventData.force === true },
+          holder
+        );
+        if (decision.kind === 'duplicate') {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        if (decision.kind === 'conflict') {
           const conflictBody = {
             ...body,
             eventType: 'hook_conflict',
-            eventData: { token, conflictingRunId: ownerHook?.runId },
+            eventData: {
+              token,
+              conflictingRunId: decision.conflictingRunId,
+              ...(decision.forceRefusedReason && {
+                forceRefusedReason: decision.forceRefusedReason,
+              }),
+            },
           };
           const event = await commitOrRetry(
             runId,
-            {
-              guards: [],
-              ops: [],
-              event: eventAppend(runId, conflictBody, hookId),
-            },
+            { guards: [], ops: [], event: eventAppend(runId, conflictBody, hookId) },
             conflictBody
           );
           return finish(event!);
         }
+        const tokenRetentionUntil =
+          data.eventData.tokenRetentionUntil && new Date(data.eventData.tokenRetentionUntil);
         const hook: Hook = {
           runId,
           hookId,
@@ -889,46 +948,78 @@ export async function createStorage(options: {
           specVersion,
           isWebhook: data.eventData.isWebhook,
           isSystem: data.eventData.isSystem,
+          tokenRetentionUntil,
         };
-        const event = await commitOrRetry(
-          runId,
+        const guards: Guard[] = [runAlive, { t: 'absent', k: keys.hook(hookId) }];
+        const ops: Op[] = [];
+        const events: EventAppend[] = [];
+        if (decision.kind === 'create') {
+          guards.push({ t: 'absent', k: tokenKey });
+        } else {
+          const { victim, claimedFrom } = decision;
+          const victimRunKey = keys.run(victim.runId);
+          guards.push(
+            { t: 'key_eq', k: tokenKey, v: victim.hookId },
+            victim.live
+              ? { t: 'status_not_in', k: victimRunKey, v: TERMINAL_RUN }
+              : victim.status
+                ? { t: 'status_in', k: victimRunKey, v: TERMINAL_RUN }
+                : { t: 'absent', k: victimRunKey }
+          );
+          ops.push(
+            { o: 'del', k: keys.hook(victim.hookId) },
+            { o: 'srem', k: keys.hooksIdxRun(victim.runId), m: victim.hookId }
+          );
+          if (victim.live) {
+            const disposed = {
+              eventType: 'hook_disposed',
+              correlationId: victim.hookId,
+              eventData: { token, forceClaimedBy: { runId, hookId } },
+              specVersion: holder!.run.specVersion,
+              createdAt: now,
+            };
+            events.push(eventAppend(victim.runId, disposed, victim.hookId));
+          }
+          hook.claimedFrom = claimedFrom;
+          body.eventData = { ...data.eventData, forceClaimedFrom: claimedFrom };
+        }
+        ops.push(
+          // SET also clears the expiry a retained victim's token key carried.
+          { o: 'set', k: tokenKey, v: hookId },
           {
-            guards: [
-              runAlive,
-              { t: 'absent', k: keys.hookToken(token) },
-              { t: 'absent', k: keys.hook(hookId) },
-            ],
-            ops: [
-              { o: 'set', k: keys.hookToken(token), v: hookId },
-              { o: 'hset', k: keys.hook(hookId), fields: fieldsOf(hook) },
-              { o: 'sadd', k: keys.hooksIdxRun(runId), m: hookId },
-            ],
-            event: eventAppend(runId, body, hookId),
+            o: 'hset',
+            k: keys.hook(hookId),
+            fields: fieldsOf({ ...hook, retainUntilMs: tokenRetentionUntil?.getTime() }),
           },
-          body
+          { o: 'sadd', k: keys.hooksIdxRun(runId), m: hookId }
         );
+        events.push(eventAppend(runId, body, hookId));
+        const event = await commitOrRetry(runId, { guards, ops, events }, body);
         return finish(event!, { hook: filterHook(hook, entityRD) });
       }
 
       case 'hook_received': {
-        // The existence check is a guard of the commit itself, so a delivery
-        // cannot land after the disposal it races.
+        // The ownership and run checks are guards of the commit itself, so a
+        // delivery cannot land after the takeover or the run end it races.
+        const hookId = data.correlationId;
         const result = await commit(redis, {
-          guards: [{ t: 'exists', k: keys.hook(data.correlationId) }],
+          guards: [{ t: 'field_eq', k: keys.hook(hookId), f: 'runId', v: runId }, runAlive],
           ops: [],
-          event: eventAppend(runId, body, data.correlationId),
+          event: eventAppend(runId, body, hookId),
         });
-        if (!result.ok) throw new HookNotFoundError(data.correlationId);
+        if (!result.ok) return refuseReceive(runId, hookId, data.eventData.token);
         return finish({ ...body, runId, eventId: result.eventId! } as Event);
       }
 
       case 'hook_disposed': {
         const hook = await readHook(data.correlationId);
-        if (!hook || hook.runId !== runId) throw new HookNotFoundError(data.correlationId);
+        if (!hook || hook.runId !== runId || runIsTerminal) {
+          throw new HookNotFoundError(data.correlationId);
+        }
         const event = await commitOrRetry(
           runId,
           {
-            guards: [{ t: 'exists', k: keys.hook(hook.hookId) }],
+            guards: [{ t: 'field_eq', k: keys.hook(hook.hookId), f: 'runId', v: runId }, runAlive],
             ops: [
               { o: 'del', k: keys.hook(hook.hookId) },
               { o: 'del', k: keys.hookToken(hook.token) },
@@ -1271,7 +1362,7 @@ export async function createStorage(options: {
         }
         const results = (await pipeline.exec()) ?? [];
         const data = results
-          .map(([, value]) => deserializeFromRedis<Hook>(value as Record<string, string>))
+          .map(([, value]) => parseHook(value as Record<string, string>))
           .filter((hook): hook is Hook => hook !== null);
 
         return {
