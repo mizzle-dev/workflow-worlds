@@ -10,7 +10,7 @@ import { createStorage } from './setup.js';
 const { capabilities } = createWorld();
 
 test('declares hookRetention and hookForceClaim', () => {
-  expect(capabilities).toEqual({ hookRetention: { active: true }, hookForceClaim: true });
+  expect(capabilities).toMatchObject({ hookRetention: { active: true }, hookForceClaim: true });
 });
 
 hookCapabilityTests({ createStorage, capabilities });

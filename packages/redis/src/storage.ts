@@ -26,6 +26,7 @@ import type {
   ListWorkflowRunsParams,
   PaginatedResponse,
   ResolveData,
+  StartHook,
   Step,
   Storage,
   Wait,
@@ -46,6 +47,7 @@ import {
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   requiresNewerWorld,
+  slotToEventId,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   stripEventDataRefs,
@@ -67,6 +69,13 @@ import {
 import type { Redis } from 'ioredis';
 import { commit, type EventAppend, type Guard, type Op } from './commit.js';
 import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
+import {
+  decideStartHookAdmission,
+  hookRetentionLimitMs,
+  refuseStartHookCreate,
+  startHookDecisionExpiresAt,
+  type StartHookDecision,
+} from './start-hook.js';
 import {
   serializeForRedis,
   deserializeFromRedis,
@@ -156,6 +165,7 @@ export async function createStorage(options: {
 }): Promise<{ storage: Storage }> {
   const { redis, config = {} } = options;
   const prefix = config.keyPrefix ?? 'workflow';
+  const retentionLimitMs = hookRetentionLimitMs(process.env.WORKFLOW_REDIS_HOOK_RETENTION_LIMIT_DAYS);
 
   // Key helpers
   const keys = {
@@ -184,6 +194,9 @@ export async function createStorage(options: {
     hookTokenPrefix: () => `${prefix}:hooks:token:`,
     hookToken: (token: string) => `${prefix}:hooks:token:${token}`,
     hooksIdxRun: (runId: string) => `${prefix}:hooks:idx:run:${runId}`,
+
+    // A start Hook candidate's decision (JSON StartHookDecision), by run id
+    startHookDecision: (runId: string) => `${prefix}:starthook:${runId}`,
 
     // Waits
     waitPrefix: (runId: string) => `${prefix}:waits:${runId}:`,
@@ -400,13 +413,127 @@ export async function createStorage(options: {
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
 
+  /**
+   * Admits a `start({ experimental_hook })` candidate on either creating
+   * write. Each attempt reads the decision, the run and the token holder,
+   * decides, and commits the verdict in one script whose guards re-check all
+   * three; a lost race decides again. Returns the candidate's run and its
+   * `run_created`.
+   */
+  async function admitStartHook(
+    path: 'run_created' | 'run_started',
+    startHook: StartHook,
+    run: WorkflowRun,
+    body: Record<string, unknown>
+  ): Promise<{ run: WorkflowRun; event: Event }> {
+    const { runId } = run;
+    const runKey = keys.run(runId);
+    const decisionKey = keys.startHookDecision(runId);
+    const tokenKey = keys.hookToken(startHook.token);
+    const expireDecision: Op = {
+      o: 'pexpireat',
+      k: decisionKey,
+      at: startHookDecisionExpiresAt(runId),
+    };
+    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+      const [recorded, runExists, holder] = await Promise.all([
+        redis.get(decisionKey),
+        redis.exists(runKey),
+        readTokenHolder(startHook.token),
+      ]);
+      const verdict = decideStartHookAdmission({
+        path,
+        runId,
+        startHook,
+        now: Date.now(),
+        retentionLimitMs,
+        state: {
+          recorded: recorded ? (JSON.parse(recorded) as StartHookDecision) : null,
+          runExists: runExists === 1,
+          holder,
+        },
+      });
+
+      if (verdict.kind === 'existing') {
+        const [stored, [event]] = await Promise.all([
+          readRun(runId),
+          readEvents(runId, [slotToEventId(FIRST_EVENT_SLOT)]),
+        ]);
+        if (!stored || !event) throw new WorkflowRunNotFoundError(runId);
+        return { run: stored, event };
+      }
+
+      if (verdict.kind === 'reject') {
+        const result = await commit(redis, {
+          guards: [
+            { t: 'absent', k: decisionKey },
+            { t: 'absent', k: runKey },
+            { t: 'key_eq', k: tokenKey, v: holder!.hookId },
+          ],
+          ops: [{ o: 'set', k: decisionKey, v: JSON.stringify(verdict.decision) }, expireDecision],
+        });
+        if (result.ok) throw verdict.error;
+        continue;
+      }
+
+      const admitted = { ...run, startHook: verdict.echo } as WorkflowRun;
+      const admittedBody = {
+        ...body,
+        eventData: { ...(body.eventData as object), startHook: verdict.echo },
+      };
+      const hook: Hook = {
+        ...verdict.hook,
+        ownerId: 'redis-owner',
+        projectId: 'redis-project',
+        environment: 'development',
+        createdAt: run.createdAt,
+        specVersion: run.specVersion,
+      };
+      const result = await commit(redis, {
+        guards: [
+          { t: 'absent', k: runKey },
+          { t: 'absent', k: keys.eventsSeq(runId) },
+          { t: 'absent', k: decisionKey },
+          { t: 'absent', k: tokenKey },
+        ],
+        ops: [
+          ...newRunOps(admitted),
+          { o: 'set', k: tokenKey, v: hook.hookId },
+          {
+            o: 'hset',
+            k: keys.hook(hook.hookId),
+            fields: fieldsOf({ ...hook, retainUntilMs: hook.tokenRetentionUntil?.getTime() }),
+          },
+          { o: 'sadd', k: keys.hooksIdxRun(runId), m: hook.hookId },
+          { o: 'set', k: decisionKey, v: JSON.stringify(verdict.decision) },
+          expireDecision,
+        ],
+        event: eventAppend(runId, admittedBody, body.correlationId as string | undefined),
+      });
+      if (result.ok) {
+        return {
+          run: admitted,
+          event: { ...admittedBody, runId, eventId: result.eventId! } as Event,
+        };
+      }
+    }
+    throw new WorkflowWorldError(
+      `Could not admit the start Hook of run "${runId}" after ${MAX_COMMIT_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
+  }
+
   async function createRunEvent(
     runId: string | null,
     data: Extract<AnyEventRequest, { eventType: 'run_created' }>,
-    resolveData: EventsResolveData
+    resolveData: EventsResolveData,
+    path: 'run_created' | 'run_started' = 'run_created'
   ): Promise<EventResult> {
     const effectiveRunId = runId || `wrun_${generateUlid()}`;
-    if (runId) {
+    const { startHook } = data.eventData;
+    // A start Hook candidate's age is judged by its admission, which refuses
+    // it with a code that stops the queued copy retrying.
+    if (runId && !startHook) {
       const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
       if (validationError) {
         throw new WorkflowWorldError(validationError, { status: 400 });
@@ -443,6 +570,13 @@ export async function createStorage(options: {
       specVersion,
       createdAt: now,
     };
+    if (startHook) {
+      const admitted = await admitStartHook(path, startHook, run, body);
+      return {
+        event: filterEvent(admitted.event, resolveData),
+        run: filterRun(admitted.run, entityResolveData(resolveData)),
+      };
+    }
     const result = await commit(redis, {
       guards: [
         { t: 'absent', k: keys.run(effectiveRunId) },
@@ -497,9 +631,11 @@ export async function createStorage(options: {
                 attributes: startData.attributes,
                 allowReservedAttributes: startData.allowReservedAttributes,
                 encryptionPublicKey: startData.encryptionPublicKey,
+                startHook: startData.startHook,
               },
             },
-            resolveData
+            resolveData,
+            'run_started'
           );
         } catch (error) {
           if (!EntityConflictError.is(error)) throw error;
@@ -905,6 +1041,7 @@ export async function createStorage(options: {
       // =======================================================================
       case 'hook_created': {
         const hookId = data.correlationId;
+        refuseStartHookCreate(runId, hookId);
         const { token } = data.eventData;
         const tokenKey = keys.hookToken(token);
         const holder = await readTokenHolder(token);
