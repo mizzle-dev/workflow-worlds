@@ -202,9 +202,13 @@ export function createWorld(config: TursoWorldConfig = {}): World {
   }
 
   const storage = async (): Promise<Storage> => (await ensureInitialized()).storage;
+  const capabilities = { inBandFence: true, maxConcurrency: true } as const;
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, {
+      inBandFence: capabilities.inBandFence,
+    }),
+    capabilities,
 
     // =========================================================================
     // STORAGE
