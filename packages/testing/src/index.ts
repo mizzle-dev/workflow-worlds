@@ -10,6 +10,7 @@
  * - **Streamer**: Binary data, named streams, null bytes
  * - **Event Sourcing**: Workflow 5 contract guards, resolveData='none', legacy/future compatibility
  * - **Slot Identity**: dense positional event IDs, concurrent appends, bump-and-report, lazy step start
+ * - **Hook Capabilities**: hookRetention and hookForceClaim, for the capabilities a World declares
  *
  * ## Usage
  *
@@ -53,3 +54,6 @@ export type { EventSourcingTestOptions } from './event-sourcing.js';
 
 export { slotIdentityTests } from './slot-identity.js';
 export type { SlotIdentityTestOptions } from './slot-identity.js';
+
+export { hookCapabilityTests } from './hook-capabilities.js';
+export type { HookCapabilityTestOptions } from './hook-capabilities.js';
