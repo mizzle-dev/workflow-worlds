@@ -77,6 +77,20 @@ return 0
 `;
 
 /**
+ * Record a handoff only when this delivery still owns the message. Doing the
+ * INCR before BullMQ accepts `moveToDelayed` let a stale delivery bump
+ * handoffs after a newer delivery had already taken ownership.
+ */
+export const INCR_HANDOFF_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  local n = redis.call('INCR', KEYS[2])
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+  return n
+end
+return 0
+`;
+
+/**
  * A job carries its message pre-encoded: BullMQ stores job data as plain
  * JSON, which would turn a step dispatch's `Uint8Array` input into an object
  * of numbered keys.
@@ -225,21 +239,6 @@ export async function createQueue(options: {
         }
       };
 
-      const clearCountsIfOwner = async () => {
-        await client
-          .eval(
-            CLEAR_COUNTS_IF_OWNER_SCRIPT,
-            3,
-            ownerKey(jobId),
-            deliveryCountKey(jobId),
-            handoffCountKey(jobId),
-            deliveryToken
-          )
-          .catch((err) => {
-            debug(`Count cleanup failed for job ${jobId}:`, err);
-          });
-      };
-
       // Per-run gate for spec 9 orchestrator messages, acquired before counting delivery.
       if (gateRunId !== undefined) {
         const gKey = gateKey(gateRunId);
@@ -319,13 +318,24 @@ export async function createQueue(options: {
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
-          await clearCountsIfOwner();
+          // Do not clear delivery counts here. BullMQ only records completion
+          // after this processor returns; clearing first let a crash before
+          // that record redeliver with attempt 1. Cleanup runs on `completed`.
           return;
         }
 
         if (outcome.kind === 'handoff') {
-          await client.incr(hoKey);
-          await client.expire(hoKey, COUNT_TTL_SECONDS);
+          // Owner-gated: a stale delivery must not bump handoffs after a
+          // newer delivery claimed the message. moveToDelayed still runs so
+          // BullMQ can reject a lost lock; a no-op handoff incr is fine then.
+          await client.eval(
+            INCR_HANDOFF_IF_OWNER_SCRIPT,
+            2,
+            ownKey,
+            hoKey,
+            deliveryToken,
+            String(COUNT_TTL_SECONDS)
+          );
           await releaseGate();
           await job.moveToDelayed(Date.now(), token);
           throw new DelayedError();
@@ -503,15 +513,25 @@ export async function createQueue(options: {
       },
     });
 
+    const clearJobCounts = (jobId: string) => {
+      void getRedisClient()
+        .then((client) =>
+          client.del(deliveryCountKey(jobId), handoffCountKey(jobId), ownerKey(jobId))
+        )
+        .catch((err) => debug('Failed to clean up job counts:', err));
+    };
+
+    // Counts stay until BullMQ has accepted the terminal outcome. Clearing
+    // earlier let a crash after ack wipe counters before completion landed.
+    workflowWorker.on('completed', (job) => {
+      if (job?.id) clearJobCounts(job.id);
+    });
+
     workflowWorker.on('failed', (job) => {
       // Final failure: no further deliveries. Drop leftover counters and the
       // owner marker. A stale in-flight delivery cannot revive the job.
       if (job?.id && typeof job.finishedOn === 'number') {
-        void getRedisClient()
-          .then((client) =>
-            client.del(deliveryCountKey(job.id!), handoffCountKey(job.id!), ownerKey(job.id!))
-          )
-          .catch((err) => debug('Failed to clean up job counts:', err));
+        clearJobCounts(job.id);
       }
     });
 

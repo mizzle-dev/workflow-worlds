@@ -748,6 +748,12 @@ describe('queue.ts per-delivery gate and count ownership', () => {
       if (script.includes('PEXPIRE')) {
         return get(keys[0]) === argv[0] ? 1 : 0;
       }
+      if (script.includes('INCR')) {
+        if (get(keys[0]) !== argv[0]) return 0;
+        const next = String(Number(strings.get(keys[1]) ?? '0') + 1);
+        strings.set(keys[1], next);
+        return Number(next);
+      }
       if (script.includes('KEYS[1], KEYS[2], KEYS[3]')) {
         return get(keys[0]) === argv[0] ? del(keys[0], keys[1], keys[2]) : 0;
       }
@@ -776,6 +782,7 @@ describe('queue.ts per-delivery gate and count ownership', () => {
       RELEASE_GATE_SCRIPT,
       RENEW_GATE_SCRIPT,
       CLEAR_COUNTS_IF_OWNER_SCRIPT,
+      INCR_HANDOFF_IF_OWNER_SCRIPT,
     } = await import('../src/queue.js');
     const redis = createScriptRedis();
     const gateKey = 'workflow:q:gate:wrun_1';
@@ -795,20 +802,24 @@ describe('queue.ts per-delivery gate and count ownership', () => {
     redis.set(ownKey, tokenB);
     expect(redis.incr(dcKey)).toBe(2);
 
-    // Stale A finishes: must not free B's gate or drop B's counts.
+    // Stale A finishes: must not free B's gate, bump handoffs, or drop counts.
     expect(redis.eval(RELEASE_GATE_SCRIPT, 1, gateKey, tokenA)).toBe(0);
     expect(redis.get(gateKey)).toBe(tokenB);
     expect(redis.eval(RENEW_GATE_SCRIPT, 1, gateKey, tokenA, '30000')).toBe(0);
+    expect(redis.eval(INCR_HANDOFF_IF_OWNER_SCRIPT, 2, ownKey, hoKey, tokenA, '604800')).toBe(0);
+    expect(redis.get(hoKey)).toBeUndefined();
     expect(redis.eval(CLEAR_COUNTS_IF_OWNER_SCRIPT, 3, ownKey, dcKey, hoKey, tokenA)).toBe(0);
     expect(redis.get(dcKey)).toBe('2');
     expect(redis.get(ownKey)).toBe(tokenB);
 
-    // B still owns the gate and can renew, then clear counts on ack.
-    // hoKey was never written, so DEL removes ownKey + dcKey only (2 keys).
+    // B still owns the gate, can hand off once, renew, then clear counts on ack.
+    expect(redis.eval(INCR_HANDOFF_IF_OWNER_SCRIPT, 2, ownKey, hoKey, tokenB, '604800')).toBe(1);
+    expect(redis.get(hoKey)).toBe('1');
     expect(redis.eval(RENEW_GATE_SCRIPT, 1, gateKey, tokenB, '30000')).toBe(1);
-    expect(redis.eval(CLEAR_COUNTS_IF_OWNER_SCRIPT, 3, ownKey, dcKey, hoKey, tokenB)).toBe(2);
+    expect(redis.eval(CLEAR_COUNTS_IF_OWNER_SCRIPT, 3, ownKey, dcKey, hoKey, tokenB)).toBe(3);
     expect(redis.get(gateKey)).toBe(tokenB);
     expect(redis.get(dcKey)).toBeUndefined();
+    expect(redis.get(hoKey)).toBeUndefined();
     expect(redis.get(ownKey)).toBeUndefined();
     expect(redis.eval(RELEASE_GATE_SCRIPT, 1, gateKey, tokenB)).toBe(1);
     expect(redis.get(gateKey)).toBeUndefined();

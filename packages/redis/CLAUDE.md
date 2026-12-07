@@ -109,7 +109,7 @@ jobOptions.deduplication = {
 
 ## Test Suite
 
-`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`. `inBandFence` and `queueAuth` skip because this World does not declare them. Every other test must pass.
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container at spec 9 (`inBandFence` and `maxConcurrency` are declared, so the fence tests run; `queueAuth` skips). `test/spec8.test.ts` pins `WORKFLOW_SPEC_VERSION=8`. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`, `fenceFirstTests`, and `spec9QueueTests`. Every test that is not skipped must pass.
 
 ## Supported Servers
 
