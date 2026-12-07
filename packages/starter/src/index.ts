@@ -50,7 +50,13 @@ export function createWorld(config: StarterWorldConfig = {}): World {
   const { streams, purgeRunStreams } = createStreamer(config);
   const storage = createStorage({ purgeRunStreams });
   const { queue, start: startQueue, close: closeQueue } = createQueue(config);
-  const capabilities = { inBandFence: true, maxConcurrency: true, rateLimits: true } as const;
+  const capabilities = {
+    inBandFence: true,
+    maxConcurrency: true,
+    rateLimits: true,
+    hookRetention: { active: true },
+    hookForceClaim: true,
+  } as const;
 
   debug('Initialization complete');
 
