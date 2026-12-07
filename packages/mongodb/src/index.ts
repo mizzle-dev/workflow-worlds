@@ -47,6 +47,22 @@ export interface MongoDBWorldConfig extends QueueConfig, StreamerConfig, MongoSt
 }
 
 /**
+ * Decides synchronously whether this MongoDB World declares the spec 9
+ * in-band writer fence capability. Multi-document transactions require a
+ * replica set or sharded cluster; priority is config > env > URI inference.
+ */
+export function declaresInBandFence(
+  config: Pick<MongoDBWorldConfig, 'inBandFence'>,
+  uri: string,
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (config.inBandFence !== undefined) return config.inBandFence;
+  const envVal = env.WORKFLOW_MONGODB_IN_BAND_FENCE;
+  if (envVal !== undefined) return envVal === 'true';
+  return uri.startsWith('mongodb+srv://') || /[?&]replicaSet=/.test(uri);
+}
+
+/**
  * Creates a MongoDB World instance.
  *
  * This implementation uses MongoDB for:
@@ -69,16 +85,22 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
       ? process.env.WORKFLOW_MONGODB_CHANGE_STREAMS === 'true'
       : true);
 
+  const inBandFence = declaresInBandFence(config, mongoUri);
+  const capabilities = inBandFence
+    ? ({ inBandFence: true, maxConcurrency: true } as const)
+    : ({ maxConcurrency: true } as const);
+
   const client = getOrCreateClient(mongoUri);
 
   debug('Creating world with:', {
     mongoUri: mongoUri.replace(/\/\/[^:]+:[^@]+@/, '//***:***@'), // Hide credentials
     databaseName,
     useChangeStreams,
+    inBandFence,
   });
 
   // Override config with resolved values
-  const resolvedConfig = { ...config, useChangeStreams };
+  const resolvedConfig = { ...config, useChangeStreams, inBandFence };
 
   // Track initialization
   let initPromise: Promise<{
@@ -121,7 +143,8 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
   const streams = async () => (await ensureInitialized()).streamer.streams;
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, { inBandFence }),
+    capabilities,
 
     // =========================================================================
     // STORAGE

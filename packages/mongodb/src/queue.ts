@@ -21,6 +21,16 @@ import {
 } from '@workflow/world';
 import type { Collection, ChangeStream, MongoClient } from 'mongodb';
 import { z } from 'zod';
+import {
+  attemptOf,
+  classifyMessage,
+  dedupeMode,
+  failureBackoffMs,
+  interpretHandlerResult,
+  normalizeHandlerTimeoutSeconds,
+  parseTimeoutSecondsBody,
+  type HandlerResult,
+} from './spec9.js';
 import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from './utils.js';
 
 const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
@@ -129,13 +139,9 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000; // 30 seconds
 const DEFAULT_MESSAGE_RETENTION_DAYS = 7;
 const IDEMPOTENCY_TTL_MS = 60_000; // 1 minute for idempotency window
 const STUCK_RECOVERY_INTERVAL_MS = 60_000; // Check for stuck messages every minute
-
-const BACKOFF_CONFIG = {
-  initialDelayMs: 1000,
-  maxDelayMs: 60_000,
-  multiplier: 2,
-  jitter: 0.2,
-};
+const GATE_LEASE_MS = 30_000;
+const GATE_RENEW_INTERVAL_MS = 10_000;
+const GATE_HELD_RETRY_DELAY_MS = 250;
 
 // =============================================================================
 // Types
@@ -155,6 +161,9 @@ interface QueuedMessage {
   payload: string;
   status: MessageStatus;
   attempt: number;
+  deliveryCount?: number;
+  handoffs?: number;
+  failures?: number;
   maxRetries: number;
   createdAt: Date;
   updatedAt: Date;
@@ -162,6 +171,8 @@ interface QueuedMessage {
   lockedUntil?: Date;
   lockToken?: string;
   idempotencyKey?: string;
+  liveKey?: string;
+  gateRunId?: string;
   lastError?: {
     message: string;
     status?: number;
@@ -170,11 +181,21 @@ interface QueuedMessage {
 }
 
 /**
+ * Per-run orchestrator gate lease document.
+ */
+interface RunGateDocument {
+  _id: string;
+  messageId: MessageId;
+  leaseUntil: Date;
+}
+
+/**
  * In-flight message tracking for graceful shutdown
  */
 interface InflightContext {
   lockToken: string;
   abortController: AbortController;
+  gateRunId?: string;
 }
 
 /**
@@ -194,11 +215,22 @@ interface QueueState {
   inflightMessages: Map<string, InflightContext>;
   watcher: Watcher | null;
   recoveryInterval: ReturnType<typeof setInterval> | null;
+  gateTimers: Set<ReturnType<typeof setInterval>>;
+  shutdownController: AbortController | null;
 }
 
 // =============================================================================
 // Utilities
 // =============================================================================
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 11000
+  );
+}
 
 /**
  * Gets the base URL for HTTP callbacks.
@@ -215,18 +247,6 @@ function getBaseUrl(configBaseUrl?: string): string {
 }
 
 /**
- * Calculate exponential backoff delay with jitter.
- */
-function calculateBackoffDelay(attempt: number): number {
-  const delay = Math.min(
-    BACKOFF_CONFIG.initialDelayMs * Math.pow(BACKOFF_CONFIG.multiplier, attempt - 1),
-    BACKOFF_CONFIG.maxDelayMs
-  );
-  const jitter = delay * BACKOFF_CONFIG.jitter * (Math.random() * 2 - 1);
-  return Math.round(delay + jitter);
-}
-
-/**
  * Sleep for a specified duration, respecting abort signal.
  */
 async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -235,11 +255,15 @@ async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       reject(new Error('Aborted'));
       return;
     }
-    const timeout = setTimeout(resolve, ms);
-    signal?.addEventListener('abort', () => {
+    const onAbort = () => {
       clearTimeout(timeout);
       reject(new Error('Aborted'));
-    });
+    };
+    const timeout = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -253,12 +277,12 @@ async function detectChangeStreamSupport(
     const stream = collection.watch([], { maxAwaitTimeMS: 1 });
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(() => {
-        stream.close();
+        stream.close().catch(() => {});
         resolve();
       }, 100);
       stream.once('error', (err) => {
         clearTimeout(timeout);
-        stream.close();
+        stream.close().catch(() => {});
         reject(err);
       });
     });
@@ -308,6 +332,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
     config.databaseName ?? process.env.WORKFLOW_MONGODB_DATABASE_NAME ?? 'workflow'
   );
   const messagesCollection = db.collection<QueuedMessage>('queue_messages');
+  const runGatesCollection = db.collection<RunGateDocument>('queue_run_gates');
 
   // Create indexes
   await Promise.all([
@@ -319,12 +344,24 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       { status: 1, scheduledFor: 1, createdAt: 1 }
     ),
 
-    // Idempotency: unique within TTL window (partial on non-null idempotencyKey)
+    // Idempotency (spec <= 8): unique within TTL window (partial on non-null idempotencyKey)
     messagesCollection.createIndex(
       { idempotencyKey: 1 },
       {
         unique: true,
         partialFilterExpression: { idempotencyKey: { $type: 'string' } },
+      }
+    ),
+
+    // Live-message deduplication (spec 9): unique while the first message is pending or processing
+    messagesCollection.createIndex(
+      { liveKey: 1 },
+      {
+        unique: true,
+        partialFilterExpression: {
+          status: { $in: ['pending', 'processing'] },
+          liveKey: { $exists: true },
+        },
       }
     ),
 
@@ -378,7 +415,43 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
     inflightMessages: new Map(),
     watcher: null,
     recoveryInterval: null,
+    gateTimers: new Set(),
+    shutdownController: null,
   };
+
+  // =========================================================================
+  // Per-Run Orchestrator Gate
+  // =========================================================================
+
+  async function acquireRunGate(runId: string, messageId: MessageId): Promise<boolean> {
+    const now = new Date();
+    const leaseUntil = new Date(now.getTime() + GATE_LEASE_MS);
+    try {
+      const result = await runGatesCollection.updateOne(
+        { _id: runId, $or: [{ leaseUntil: { $lt: now } }, { messageId }] },
+        { $set: { messageId, leaseUntil } },
+        { upsert: true }
+      );
+      return result.matchedCount > 0 || result.upsertedCount > 0;
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
+  async function renewRunGate(runId: string, messageId: MessageId): Promise<void> {
+    const leaseUntil = new Date(Date.now() + GATE_LEASE_MS);
+    await runGatesCollection.updateOne(
+      { _id: runId, messageId },
+      { $set: { leaseUntil } }
+    );
+  }
+
+  async function releaseRunGate(runId: string, messageId: MessageId): Promise<void> {
+    await runGatesCollection.deleteOne({ _id: runId, messageId });
+  }
 
   // =========================================================================
   // Lock Management
@@ -387,7 +460,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
   /**
    * Acquire lock on a message for processing.
    */
-  async function acquireLock(messageId: MessageId): Promise<{ lockToken: string } | null> {
+  async function acquireLock(messageId: MessageId): Promise<QueuedMessage | null> {
     const now = new Date();
     const lockToken = generateUlid();
     const lockedUntil = new Date(now.getTime() + lockDurationMs);
@@ -409,7 +482,45 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       { returnDocument: 'after' }
     );
 
-    return result ? { lockToken } : null;
+    return result ?? null;
+  }
+
+  /**
+   * Unlock a gated message back to pending when its run's gate is held,
+   * without incrementing deliveryCount.
+   */
+  async function deferForGate(messageId: MessageId, lockToken: string): Promise<void> {
+    const now = new Date();
+    await messagesCollection.updateOne(
+      { messageId, lockToken, status: 'processing' },
+      {
+        $set: {
+          status: 'pending',
+          scheduledFor: new Date(now.getTime() + GATE_HELD_RETRY_DELAY_MS),
+          updatedAt: now,
+        },
+        $unset: { lockToken: '', lockedUntil: '' },
+      }
+    );
+  }
+
+  /**
+   * Increments `deliveryCount` at delivery start (after gate admission).
+   */
+  async function startDelivery(
+    messageId: MessageId,
+    lockToken: string
+  ): Promise<QueuedMessage | null> {
+    const now = new Date();
+    const result = await messagesCollection.findOneAndUpdate(
+      { messageId, lockToken, status: 'processing' },
+      {
+        $inc: { deliveryCount: 1 },
+        $set: { updatedAt: now },
+      },
+      { returnDocument: 'after' }
+    );
+    return result ?? null;
   }
 
   /**
@@ -455,18 +566,18 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
     messageId: MessageId,
     lockToken: string,
     error: { message: string; status?: number },
-    currentAttempt: number,
-    msgMaxRetries: number
+    failures: number,
+    backoff: number | 'give-up'
   ): Promise<void> {
     const now = new Date();
 
-    if (currentAttempt >= msgMaxRetries) {
-      // Max retries reached - mark as failed
+    if (backoff === 'give-up') {
       await messagesCollection.updateOne(
         { messageId, lockToken, status: 'processing' },
         {
           $set: {
             status: 'failed',
+            failures,
             lastError: { ...error, timestamp: now },
             updatedAt: now,
           },
@@ -474,15 +585,14 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         }
       );
     } else {
-      // Schedule retry with backoff
-      const delay = calculateBackoffDelay(currentAttempt);
-      const scheduledFor = new Date(now.getTime() + delay);
+      const scheduledFor = new Date(now.getTime() + backoff);
 
       await messagesCollection.updateOne(
         { messageId, lockToken, status: 'processing' },
         {
           $set: {
             status: 'pending',
+            failures,
             scheduledFor,
             lastError: { ...error, timestamp: now },
             updatedAt: now,
@@ -495,15 +605,15 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
   }
 
   /**
-   * Reschedule message after 503 (not counted as failure).
+   * Reschedule message after 503 with a delay (not counted as failure).
    */
   async function rescheduleMessage(
     messageId: MessageId,
     lockToken: string,
-    delaySeconds: number
+    delayMs: number
   ): Promise<void> {
     const now = new Date();
-    const scheduledFor = new Date(now.getTime() + delaySeconds * 1000);
+    const scheduledFor = new Date(now.getTime() + delayMs);
 
     await messagesCollection.updateOne(
       { messageId, lockToken, status: 'processing' },
@@ -523,88 +633,159 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
   // =========================================================================
 
   /**
-   * Process a single message.
+   * Process a single locked message.
    */
   async function processMessage(msg: QueuedMessage, lockToken: string): Promise<void> {
     const abortController = new AbortController();
+    const rawBody = payloadText(msg.payload);
+    const cls = classifyMessage(parseQueueMessage(rawBody));
+    const gateRunId = msg.gateRunId ?? (cls.kind === 'orchestrator9' ? cls.runId : undefined);
 
     // Track in-flight
-    state.inflightMessages.set(msg.messageId, { lockToken, abortController });
+    state.inflightMessages.set(msg.messageId, { lockToken, abortController, gateRunId });
+
+    let gateAcquired = false;
+    let gateRenewTimer: ReturnType<typeof setInterval> | null = null;
 
     try {
-      try {
-        const response = await fetch(
-          `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
-          {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              'x-vqs-queue-name': msg.queueName,
-              'x-vqs-message-id': msg.messageId,
-              'x-vqs-message-attempt': String(msg.attempt),
-            },
-            body: payloadText(msg.payload),
-            signal: abortController.signal,
-          }
-        );
-
-        if (response.ok) {
-          const success = await completeMessage(msg.messageId, lockToken);
-          if (!success) {
-            debug('Lock lost during completion:', msg.messageId);
-          }
+      if (gateRunId !== undefined) {
+        gateAcquired = await acquireRunGate(gateRunId, msg.messageId);
+        if (!gateAcquired) {
+          await deferForGate(msg.messageId, lockToken);
           return;
         }
-
-        const text = await response.text();
-
-        // Handle 503 with timeoutSeconds (not a failure)
-        if (response.status === 503) {
-          try {
-            const { timeoutSeconds } = JSON.parse(text);
-            if (typeof timeoutSeconds === 'number' && timeoutSeconds >= 0) {
-              await rescheduleMessage(msg.messageId, lockToken, timeoutSeconds);
-              return;
-            }
-          } catch {
-            // Not a valid retry response
-          }
-        }
-
-        // Other error - schedule retry or fail
-        await failMessage(
-          msg.messageId,
-          lockToken,
-          { message: text, status: response.status },
-          msg.attempt,
-          msg.maxRetries
-        );
-
-        debug('Message processing failed:', {
-          messageId: msg.messageId,
-          queueName: msg.queueName,
-          status: response.status,
-          attempt: msg.attempt,
-        });
-      } catch (err: any) {
-        if (err.name === 'AbortError' || state.isShuttingDown) {
-          // Aborted during shutdown - release lock
-          await releaseLock(msg.messageId, lockToken);
-          return;
-        }
-
-        // Network error - schedule retry
-        await failMessage(
-          msg.messageId,
-          lockToken,
-          { message: err.message || 'Network error' },
-          msg.attempt,
-          msg.maxRetries
-        );
-
-        debug('Network error:', err);
+        gateRenewTimer = setInterval(() => {
+          renewRunGate(gateRunId, msg.messageId).catch((err) => {
+            debug('Gate lease renewal error:', err);
+          });
+        }, GATE_RENEW_INTERVAL_MS);
+        state.gateTimers.add(gateRenewTimer);
       }
+
+      while (!state.isShuttingDown) {
+        const current = await startDelivery(msg.messageId, lockToken);
+        if (!current) {
+          debug('Lock lost before delivery:', msg.messageId);
+          return;
+        }
+
+        const deliveryCount = current.deliveryCount ?? 1;
+        const handoffs = current.handoffs ?? 0;
+        const attempt = attemptOf({ deliveryCount, handoffs });
+
+        let handlerResult: HandlerResult;
+        let failureError: { message: string; status?: number } = { message: 'Handler failed' };
+
+        try {
+          const response = await fetch(
+            `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'x-vqs-queue-name': current.queueName,
+                'x-vqs-message-id': current.messageId,
+                'x-vqs-message-attempt': String(attempt),
+                'x-vqs-message-delivery-count': String(deliveryCount),
+              },
+              body: rawBody,
+              signal: abortController.signal,
+            }
+          );
+
+          if (response.ok) {
+            handlerResult = { ok: true };
+          } else {
+            const text = await response.text();
+            if (response.status === 503) {
+              const timeoutSeconds = parseTimeoutSecondsBody(text);
+              if (timeoutSeconds !== undefined) {
+                handlerResult = { ok: true, timeoutSeconds };
+              } else {
+                handlerResult = { ok: false };
+                failureError = { message: text, status: response.status };
+              }
+            } else {
+              handlerResult = { ok: false };
+              failureError = { message: text, status: response.status };
+            }
+          }
+        } catch (err: any) {
+          if (err?.name === 'AbortError' || state.isShuttingDown) {
+            await releaseLock(current.messageId, lockToken);
+            return;
+          }
+          handlerResult = { ok: false };
+          failureError = { message: err?.message || 'Network error' };
+          debug('Network error:', err);
+        }
+
+        const outcome = interpretHandlerResult(cls, handlerResult);
+
+        if (outcome.kind === 'ack') {
+          const success = await completeMessage(current.messageId, lockToken);
+          if (!success) {
+            debug('Lock lost during completion:', current.messageId);
+          }
+          return;
+        }
+
+        if (outcome.kind === 'handoff') {
+          const now = new Date();
+          if (state.isShuttingDown) {
+            await messagesCollection.updateOne(
+              { messageId: current.messageId, lockToken, status: 'processing' },
+              {
+                $inc: { handoffs: 1 },
+                $set: { status: 'pending', scheduledFor: now, updatedAt: now },
+                $unset: { lockToken: '', lockedUntil: '' },
+              }
+            );
+            return;
+          }
+          await messagesCollection.updateOne(
+            { messageId: current.messageId, lockToken, status: 'processing' },
+            {
+              $inc: { handoffs: 1 },
+              $set: { lockedUntil: new Date(now.getTime() + lockDurationMs), updatedAt: now },
+            }
+          );
+          if (gateRunId !== undefined) {
+            await renewRunGate(gateRunId, current.messageId).catch(() => {});
+          }
+          continue;
+        }
+
+        if (outcome.kind === 'redeliver') {
+          await rescheduleMessage(current.messageId, lockToken, outcome.delayMs);
+          return;
+        }
+
+        const nextFailures = (current.failures ?? 0) + 1;
+        const backoff = failureBackoffMs(cls, nextFailures);
+        await failMessage(current.messageId, lockToken, failureError, nextFailures, backoff);
+        debug('Message processing failed:', {
+          messageId: current.messageId,
+          queueName: current.queueName,
+          status: failureError.status,
+          attempt,
+          deliveryCount,
+        });
+        return;
+      }
+
+      // Shutdown began between iterations; release lock back to pending.
+      await releaseLock(msg.messageId, lockToken);
     } finally {
+      if (gateRenewTimer) {
+        clearInterval(gateRenewTimer);
+        state.gateTimers.delete(gateRenewTimer);
+      }
+      if (gateRunId !== undefined && gateAcquired) {
+        await releaseRunGate(gateRunId, msg.messageId).catch((err) => {
+          debug('Gate release error:', err);
+        });
+      }
       state.inflightMessages.delete(msg.messageId);
       releaseConcurrency();
     }
@@ -654,6 +835,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         debug('Starting polling watcher');
 
         while (running && !state.isShuttingDown) {
+          let dispatched = false;
           try {
             const now = new Date();
 
@@ -667,12 +849,11 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             );
 
             if (msg) {
-              // Try to acquire lock
-              const lock = await acquireLock(msg.messageId);
-              if (lock) {
+              const locked = await acquireLock(msg.messageId);
+              if (locked && locked.lockToken) {
                 await acquireConcurrency();
-                // Process in background
-                processMessage(msg, lock.lockToken).catch((err) => {
+                dispatched = true;
+                processMessage(locked, locked.lockToken).catch((err) => {
                   debug('Error processing message:', err);
                 });
               }
@@ -681,9 +862,11 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             debug('Poll error:', err);
           }
 
+          if (dispatched) continue;
+
           // Wait before next poll
           try {
-            await sleep(pollIntervalMs);
+            await sleep(pollIntervalMs, state.shutdownController?.signal);
           } catch {
             // Interrupted - check loop condition
           }
@@ -729,6 +912,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         pollingForScheduled = true;
         (async () => {
           while (pollingForScheduled && !state.isShuttingDown) {
+            let dispatched = false;
             try {
               const now = new Date();
               const msg = await messagesCollection.findOne(
@@ -740,10 +924,11 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
               );
 
               if (msg) {
-                const lock = await acquireLock(msg.messageId);
-                if (lock) {
+                const locked = await acquireLock(msg.messageId);
+                if (locked && locked.lockToken) {
                   await acquireConcurrency();
-                  processMessage(msg, lock.lockToken).catch((err) => {
+                  dispatched = true;
+                  processMessage(locked, locked.lockToken).catch((err) => {
                     debug('Error processing message:', err);
                   });
                 }
@@ -752,7 +937,9 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
               debug('Scheduled poll error:', err);
             }
 
-            await sleep(pollIntervalMs).catch(() => {});
+            if (dispatched) continue;
+
+            await sleep(pollIntervalMs, state.shutdownController?.signal).catch(() => {});
           }
         })();
 
@@ -766,10 +953,10 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
           // Check if scheduled for now
           const now = new Date();
           if (doc.scheduledFor <= now) {
-            const lock = await acquireLock(doc.messageId);
-            if (lock) {
+            const locked = await acquireLock(doc.messageId);
+            if (locked && locked.lockToken) {
               await acquireConcurrency();
-              processMessage(doc, lock.lockToken).catch((err) => {
+              processMessage(locked, locked.lockToken).catch((err) => {
                 debug('Error processing message:', err);
               });
             }
@@ -827,33 +1014,70 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       const now = new Date();
       const messageId = `msg_${generateUlid()}` as MessageId;
       const serialized = stringifyQueueMessage(message);
+      const cls = classifyMessage(message);
+      const mode = dedupeMode(cls, opts?.idempotencyKey);
+      const gateRunId = cls.kind === 'orchestrator9' ? cls.runId : undefined;
       // A wait continuation is an ordinary message delivered after a delay.
       const scheduledFor =
         opts?.delaySeconds && opts.delaySeconds > 0
           ? new Date(now.getTime() + opts.delaySeconds * 1000)
           : now;
 
-      // Atomic upsert for idempotency
-      if (opts?.idempotencyKey) {
+      const baseDoc: QueuedMessage = {
+        messageId,
+        queueName,
+        payload: serialized,
+        status: 'pending',
+        attempt: 1,
+        deliveryCount: 0,
+        handoffs: 0,
+        failures: 0,
+        maxRetries,
+        createdAt: now,
+        updatedAt: now,
+        scheduledFor,
+        ...(gateRunId !== undefined ? { gateRunId } : {}),
+      };
+
+      // Spec 9 keyed sends: dedupe while the first message is live (pending or processing)
+      if (mode === 'while-live') {
+        const liveKey = opts!.idempotencyKey!;
+        for (let insertAttempt = 0; insertAttempt < 2; insertAttempt++) {
+          try {
+            await messagesCollection.insertOne({ ...baseDoc, liveKey });
+            return { messageId };
+          } catch (error) {
+            if (isDuplicateKeyError(error)) {
+              const existing = await messagesCollection.findOne({
+                liveKey,
+                status: { $in: ['pending', 'processing'] },
+              });
+              if (existing) {
+                return { messageId: existing.messageId };
+              }
+              continue;
+            }
+            throw error;
+          }
+        }
+      }
+
+      // Spec <= 8 keyed sends: atomic upsert for TTL idempotency
+      if (mode === 'ttl-5s') {
+        const idempotencyKey = opts!.idempotencyKey!;
         const idempotencyCutoff = new Date(now.getTime() - IDEMPOTENCY_TTL_MS);
 
         try {
+          const { updatedAt: _updatedAt, ...insertFields } = baseDoc;
           const result = await messagesCollection.findOneAndUpdate(
             {
-              idempotencyKey: opts.idempotencyKey,
+              idempotencyKey,
               createdAt: { $gt: idempotencyCutoff },
             },
             {
               $setOnInsert: {
-                messageId,
-                queueName,
-                payload: serialized,
-                status: 'pending' as MessageStatus,
-                attempt: 1,
-                maxRetries,
-                createdAt: now,
-                scheduledFor,
-                idempotencyKey: opts.idempotencyKey,
+                ...insertFields,
+                idempotencyKey,
               },
               $set: { updatedAt: now },
             },
@@ -863,12 +1087,10 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
           if (result) {
             return { messageId: result.messageId };
           }
-        } catch (error: any) {
+        } catch (error) {
           // Duplicate key on idempotencyKey - find existing
-          if (error.code === 11000) {
-            const existing = await messagesCollection.findOne({
-              idempotencyKey: opts.idempotencyKey,
-            });
+          if (isDuplicateKeyError(error)) {
+            const existing = await messagesCollection.findOne({ idempotencyKey });
             if (existing) {
               return { messageId: existing.messageId };
             }
@@ -878,17 +1100,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       }
 
       // No idempotency key - simple insert
-      await messagesCollection.insertOne({
-        messageId,
-        queueName,
-        payload: serialized,
-        status: 'pending',
-        attempt: 1,
-        maxRetries,
-        createdAt: now,
-        updatedAt: now,
-        scheduledFor,
-      });
+      await messagesCollection.insertOne(baseDoc);
 
       return { messageId };
     },
@@ -897,13 +1109,19 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       prefix: QueuePrefix,
       handler: (
         message: unknown,
-        meta: { attempt: number; queueName: ValidQueueName; messageId: MessageId }
+        meta: {
+          attempt: number;
+          deliveryCount?: number;
+          queueName: ValidQueueName;
+          messageId: MessageId;
+        }
       ) => Promise<unknown>
     ): (req: Request) => Promise<Response> {
       const HeaderParser = z.object({
         'x-vqs-queue-name': z.string(),
         'x-vqs-message-id': z.string(),
         'x-vqs-message-attempt': z.coerce.number(),
+        'x-vqs-message-delivery-count': z.coerce.number().int().positive().optional(),
       });
 
       return async (req: Request): Promise<Response> => {
@@ -921,6 +1139,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         const queueName = headers.data['x-vqs-queue-name'] as ValidQueueName;
         const messageId = headers.data['x-vqs-message-id'] as MessageId;
         const attempt = headers.data['x-vqs-message-attempt'];
+        const deliveryCount = headers.data['x-vqs-message-delivery-count'] ?? attempt;
 
         if (!queueName.startsWith(prefix)) {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
@@ -929,16 +1148,16 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         const body = parseQueueMessage(await req.text());
 
         try {
-          const result = (await handler(body, { attempt, queueName, messageId })) as
-            | { timeoutSeconds?: unknown }
-            | undefined;
+          const result = await handler(body, {
+            attempt,
+            deliveryCount,
+            queueName,
+            messageId,
+          });
 
-          // The handler asks for a redelivery after a delay (0 is "now").
-          if (typeof result?.timeoutSeconds === 'number' && result.timeoutSeconds >= 0) {
-            return Response.json(
-              { timeoutSeconds: result.timeoutSeconds },
-              { status: 503 }
-            );
+          const timeoutSeconds = normalizeHandlerTimeoutSeconds(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
 
           return Response.json({ ok: true });
@@ -967,6 +1186,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       debug('Starting queue processing...');
       state.isRunning = true;
       state.isShuttingDown = false;
+      state.shutdownController = new AbortController();
 
       // Recover any stuck messages first
       await recoverStuckMessages();
@@ -996,6 +1216,8 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
 
       debug('Shutting down queue...');
       state.isShuttingDown = true;
+      state.shutdownController?.abort();
+      state.shutdownController = null;
 
       // Stop recovery interval
       if (state.recoveryInterval) {
@@ -1014,11 +1236,20 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         await sleep(100).catch(() => {});
       }
 
-      // Abort and release locks for remaining messages
+      // Clear any remaining gate renewal timers
+      for (const timer of state.gateTimers) {
+        clearInterval(timer);
+      }
+      state.gateTimers.clear();
+
+      // Abort and release locks and gates for remaining messages
       for (const [messageId, ctx] of state.inflightMessages) {
         debug(`Force-releasing lock for: ${messageId}`);
         ctx.abortController.abort();
         await releaseLock(messageId as MessageId, ctx.lockToken).catch(() => {});
+        if (ctx.gateRunId) {
+          await releaseRunGate(ctx.gateRunId, messageId as MessageId).catch(() => {});
+        }
       }
       state.inflightMessages.clear();
 
