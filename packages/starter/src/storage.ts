@@ -124,12 +124,7 @@ function filterStep(step: Step, resolveData: ResolveData = 'all'): Step {
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  const cloned = deepClone(event);
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = cloned as Event & { eventData?: unknown };
-    return rest as Event;
-  }
-  return stripEventDataRefs(cloned, resolveData);
+  return stripEventDataRefs(deepClone(event), resolveData);
 }
 
 function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {

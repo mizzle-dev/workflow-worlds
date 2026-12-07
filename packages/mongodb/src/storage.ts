@@ -225,10 +225,6 @@ function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = event as Event & { eventData?: unknown };
-    return rest as Event;
-  }
   return stripEventDataRefs(event, resolveData);
 }
 
