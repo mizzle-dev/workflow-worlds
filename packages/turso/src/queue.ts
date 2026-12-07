@@ -251,12 +251,7 @@ export function createQueue(config: QueueConfig): {
     }
 
     const nextFailures = failures + 1;
-    const backoff =
-      cls.kind === 'legacy' && config.maxRetries !== undefined
-        ? nextFailures >= MAX_RETRIES
-          ? 'give-up'
-          : 0
-        : failureBackoffMs(cls, nextFailures);
+    const backoff = failureBackoffMs(cls, nextFailures, MAX_RETRIES);
 
     if (backoff === 'give-up') {
       await client.execute({

@@ -181,11 +181,14 @@ interface QueuedMessage {
 }
 
 /**
- * Per-run orchestrator gate lease document.
+ * Per-run orchestrator gate lease document. The delivery holding it is named
+ * by its message lock token: a message whose lock expired and was claimed
+ * again is a different delivery, and waits for the lease like any other.
  */
 interface RunGateDocument {
   _id: string;
   messageId: MessageId;
+  lockToken: string;
   leaseUntil: Date;
 }
 
@@ -423,13 +426,17 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
   // Per-Run Orchestrator Gate
   // =========================================================================
 
-  async function acquireRunGate(runId: string, messageId: MessageId): Promise<boolean> {
+  async function acquireRunGate(
+    runId: string,
+    messageId: MessageId,
+    lockToken: string
+  ): Promise<boolean> {
     const now = new Date();
     const leaseUntil = new Date(now.getTime() + GATE_LEASE_MS);
     try {
       const result = await runGatesCollection.updateOne(
-        { _id: runId, $or: [{ leaseUntil: { $lt: now } }, { messageId }] },
-        { $set: { messageId, leaseUntil } },
+        { _id: runId, $or: [{ leaseUntil: { $lt: now } }, { lockToken }] },
+        { $set: { messageId, lockToken, leaseUntil } },
         { upsert: true }
       );
       return result.matchedCount > 0 || result.upsertedCount > 0;
@@ -441,16 +448,13 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
     }
   }
 
-  async function renewRunGate(runId: string, messageId: MessageId): Promise<void> {
+  async function renewRunGate(runId: string, lockToken: string): Promise<void> {
     const leaseUntil = new Date(Date.now() + GATE_LEASE_MS);
-    await runGatesCollection.updateOne(
-      { _id: runId, messageId },
-      { $set: { leaseUntil } }
-    );
+    await runGatesCollection.updateOne({ _id: runId, lockToken }, { $set: { leaseUntil } });
   }
 
-  async function releaseRunGate(runId: string, messageId: MessageId): Promise<void> {
-    await runGatesCollection.deleteOne({ _id: runId, messageId });
+  async function releaseRunGate(runId: string, lockToken: string): Promise<void> {
+    await runGatesCollection.deleteOne({ _id: runId, lockToken });
   }
 
   // =========================================================================
@@ -506,18 +510,25 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
 
   /**
    * Increments `deliveryCount` at delivery start (after gate admission).
+   * A message the previous release stored has only `attempt`, the number of
+   * its next delivery, so its counters start from the deliveries it made.
    */
   async function startDelivery(
     messageId: MessageId,
     lockToken: string
   ): Promise<QueuedMessage | null> {
-    const now = new Date();
+    const earlierDeliveries = { $max: [{ $subtract: ['$attempt', 1] }, 0] };
     const result = await messagesCollection.findOneAndUpdate(
       { messageId, lockToken, status: 'processing' },
-      {
-        $inc: { deliveryCount: 1 },
-        $set: { updatedAt: now },
-      },
+      [
+        {
+          $set: {
+            deliveryCount: { $add: [{ $ifNull: ['$deliveryCount', earlierDeliveries] }, 1] },
+            failures: { $ifNull: ['$failures', earlierDeliveries] },
+            updatedAt: new Date(),
+          },
+        },
+      ],
       { returnDocument: 'after' }
     );
     return result ?? null;
@@ -649,13 +660,13 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
 
     try {
       if (gateRunId !== undefined) {
-        gateAcquired = await acquireRunGate(gateRunId, msg.messageId);
+        gateAcquired = await acquireRunGate(gateRunId, msg.messageId, lockToken);
         if (!gateAcquired) {
           await deferForGate(msg.messageId, lockToken);
           return;
         }
         gateRenewTimer = setInterval(() => {
-          renewRunGate(gateRunId, msg.messageId).catch((err) => {
+          renewRunGate(gateRunId, lockToken).catch((err) => {
             debug('Gate lease renewal error:', err);
           });
         }, GATE_RENEW_INTERVAL_MS);
@@ -751,7 +762,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             }
           );
           if (gateRunId !== undefined) {
-            await renewRunGate(gateRunId, current.messageId).catch(() => {});
+            await renewRunGate(gateRunId, lockToken).catch(() => {});
           }
           continue;
         }
@@ -762,7 +773,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         }
 
         const nextFailures = (current.failures ?? 0) + 1;
-        const backoff = failureBackoffMs(cls, nextFailures);
+        const backoff = failureBackoffMs(cls, nextFailures, current.maxRetries ?? maxRetries);
         await failMessage(current.messageId, lockToken, failureError, nextFailures, backoff);
         debug('Message processing failed:', {
           messageId: current.messageId,
@@ -782,7 +793,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         state.gateTimers.delete(gateRenewTimer);
       }
       if (gateRunId !== undefined && gateAcquired) {
-        await releaseRunGate(gateRunId, msg.messageId).catch((err) => {
+        await releaseRunGate(gateRunId, lockToken).catch((err) => {
           debug('Gate release error:', err);
         });
       }
@@ -1248,7 +1259,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         ctx.abortController.abort();
         await releaseLock(messageId as MessageId, ctx.lockToken).catch(() => {});
         if (ctx.gateRunId) {
-          await releaseRunGate(ctx.gateRunId, messageId as MessageId).catch(() => {});
+          await releaseRunGate(ctx.gateRunId, ctx.lockToken).catch(() => {});
         }
       }
       state.inflightMessages.clear();

@@ -331,13 +331,18 @@ const SPEC9_BACKOFF_CAP_MS = 5 * 60 * 1000;
 
 /**
  * Delay before redelivering a message whose delivery failed (`failures` so far,
- * at least 1), or `'give-up'`. Earlier messages retry at once, three times.
+ * at least 1), or `'give-up'`. Earlier messages retry at once until
+ * `legacyMaxFailures` deliveries have failed (a queue's `maxRetries`).
  * Spec 9 messages back off 1 s, 2 s, 4 s ... to 5 min, and the schedule spans
  * well over `QUEUE_MIN_STEP_REDELIVERY_SPAN_MS` from `@workflow/world`.
  */
-export function failureBackoffMs(cls: MessageClass, failures: number): number | 'give-up' {
+export function failureBackoffMs(
+  cls: MessageClass,
+  failures: number,
+  legacyMaxFailures: number = LEGACY_MAX_FAILED_DELIVERIES
+): number | 'give-up' {
   if (cls.kind === 'legacy') {
-    return failures >= LEGACY_MAX_FAILED_DELIVERIES ? 'give-up' : 0;
+    return failures >= legacyMaxFailures ? 'give-up' : 0;
   }
   if (failures >= SPEC9_MAX_FAILED_DELIVERIES) return 'give-up';
   return Math.min(1000 * 2 ** (failures - 1), SPEC9_BACKOFF_CAP_MS);
