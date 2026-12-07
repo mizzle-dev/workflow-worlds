@@ -138,13 +138,17 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
      * transaction a delivery to the victim cannot be ordered against the
      * takeover that disposes its hook. A standalone server still retains
      * hooks, and there a delivery keeps the receive-versus-terminal
-     * check-then-append window every hook has always had. The runtime reads
-     * this inside a delivery, after storage has initialized.
+     * check-then-append window every hook has always had. A start Hook's
+     * admission is one transaction too, so a standalone server refuses it.
+     * The runtime reads this inside a delivery, after storage has initialized.
      */
     get capabilities(): WorldCapabilities {
       return {
         hookRetention: { active: true },
-        ...(supportsTransactions && { hookForceClaim: true }),
+        ...(supportsTransactions && {
+          hookForceClaim: true,
+          atomicStartHook: { active: true },
+        }),
       };
     },
 

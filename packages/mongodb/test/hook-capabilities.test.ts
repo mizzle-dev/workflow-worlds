@@ -28,7 +28,7 @@ test('declares no force claim before it has seen the topology', () => {
 test(`declares the capabilities a ${transactional ? 'transactional' : 'standalone'} server supports`, () => {
   expect(capabilities).toEqual(
     transactional
-      ? { hookRetention: { active: true }, hookForceClaim: true }
+      ? { hookRetention: { active: true }, hookForceClaim: true, atomicStartHook: { active: true } }
       : { hookRetention: { active: true } }
   );
 });

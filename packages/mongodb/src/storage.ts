@@ -23,6 +23,7 @@ import {
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
+  START_HOOK_ADMISSION_DISABLED,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
@@ -65,6 +66,7 @@ import {
   type ListWorkflowRunsParams,
   type PaginatedResponse,
   type ResolveData,
+  type StartHook,
   type Step,
   type Storage,
   type Wait,
@@ -72,6 +74,14 @@ import {
 } from '@workflow/world';
 import { MongoClient, type ClientSession, type Collection, type Document } from 'mongodb';
 import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
+import {
+  decideStartHookAdmission,
+  hookRetentionLimitMs,
+  refuseStartHookCreate,
+  startHookDecisionExpiresAt,
+  type StartHookDecision,
+  type StartHookEcho,
+} from './start-hook.js';
 import { generateUlid } from './utils.js';
 
 
@@ -92,10 +102,14 @@ type StepDocument = Step & Document;
 /**
  * `releaseAt` is set by the terminal sweep on a hook it retains, so it is
  * unset exactly while the hook's run is alive. `receiveWrites` exists only so
- * a delivery writes the hook and write-conflicts with a takeover deleting it.
+ * a delivery, or a start Hook refusal naming the hook's run, writes the hook
+ * and write-conflicts with a takeover or sweep that deletes or retains it.
  */
 type HookDocument = Hook & Document & { releaseAt?: Date; receiveWrites?: number };
 type WaitDocument = Wait & Document;
+/** A start Hook candidate's decision; the TTL monitor drops it once nothing reads it. */
+type StartHookDecisionDocument = StartHookDecision & Document & { runId: string; expireAt: Date };
+type RunCreatedRequest = Extract<AnyEventRequest, { eventType: 'run_created' }>;
 interface EventDocument extends Document {
   runId: string;
   eventId: string;
@@ -279,6 +293,8 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
   const eventsCollection = db.collection<EventDocument>('events');
   const hooksCollection = db.collection<HookDocument>('hooks');
   const waitsCollection = db.collection<WaitDocument>('waits');
+  const startHookDecisionsCollection = db.collection<StartHookDecisionDocument>('startHookDecisions');
+  const retentionLimitMs = hookRetentionLimitMs(process.env.WORKFLOW_MONGODB_HOOK_RETENTION_LIMIT_DAYS);
 
   await migrateEventIndexes(eventsCollection);
 
@@ -303,6 +319,9 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     hooksCollection.createIndex({ releaseAt: 1 }, { expireAfterSeconds: 0 }),
 
     waitsCollection.createIndex({ runId: 1, waitId: 1 }, { unique: true }),
+
+    startHookDecisionsCollection.createIndex({ runId: 1 }, { unique: true }),
+    startHookDecisionsCollection.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
 
   // Transactions need a replica set or a sharded cluster.
@@ -588,25 +607,22 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
 
-  async function createRunEvent(
-    runId: string | null,
-    data: Extract<AnyEventRequest, { eventType: 'run_created' }>,
-    resolveData: EventsResolveData
-  ): Promise<EventResult> {
-    const effectiveRunId = runId || `wrun_${generateUlid()}`;
-    if (runId) {
-      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
-      if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
-    }
-    const eventData = data.eventData;
-    validateAttributeChanges(
-      Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
-      { allowReservedAttributes: eventData.allowReservedAttributes === true }
-    );
-    const now = new Date();
+  /** The run a `run_created` creates and its event at slot 1, carrying the start Hook echo when admitted. */
+  function newRun(
+    runId: string,
+    data: RunCreatedRequest,
+    now: Date,
+    startHook?: StartHookEcho
+  ): { run: WorkflowRun; eventDoc: EventDocument } {
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+    const {
+      dynamicWorkflowCode: _dynamicWorkflowCode,
+      dynamicWorkflowCodeRef: _dynamicWorkflowCodeRef,
+      startHook: _requested,
+      ...eventData
+    } = data.eventData;
     const run = {
-      runId: effectiveRunId,
+      runId,
       deploymentId: eventData.deploymentId,
       workflowName: eventData.workflowName,
       status: 'pending',
@@ -614,23 +630,150 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       executionContext: eventData.executionContext,
       input: eventData.input,
       attributes: eventData.attributes ?? {},
+      ...(startHook && { startHook }),
       createdAt: now,
       updatedAt: now,
     } as WorkflowRun;
-    const {
-      dynamicWorkflowCode: _dynamicWorkflowCode,
-      dynamicWorkflowCodeRef: _dynamicWorkflowCodeRef,
-      ...storedEventData
-    } = eventData;
     const eventDoc = stripUndefined({
-      runId: effectiveRunId,
+      runId,
       eventId: slotToEventId(FIRST_EVENT_SLOT),
       eventType: 'run_created',
       correlationId: data.correlationId,
-      eventData: storedEventData,
+      eventData: startHook ? { ...eventData, startHook } : eventData,
       specVersion,
       createdAt: now,
     }) as EventDocument;
+    return { run, eventDoc };
+  }
+
+  type Admission =
+    | { kind: 'existing' }
+    | { kind: 'reject'; error: Error }
+    | { kind: 'accept'; run: WorkflowRun; event: Event };
+
+  /**
+   * Admits a `start({ experimental_hook })` candidate in one transaction that
+   * writes its decision and, when accepted, its run, its start Hook and
+   * `run_created`. Two copies of one candidate collide on the decision's
+   * unique runId, two candidates for one token on the hooks' unique token.
+   * Returns the candidate's run and its `run_created`.
+   */
+  async function admitStartHook(
+    runId: string,
+    path: 'run_created' | 'run_started',
+    data: RunCreatedRequest,
+    startHook: StartHook
+  ): Promise<{ run: WorkflowRun; event: Event }> {
+    if (!supportsTransactions) {
+      throw new WorkflowWorldError(
+        'Start Hooks need a MongoDB replica set or sharded cluster, where admission is one transaction',
+        { status: 503, code: START_HOOK_ADMISSION_DISABLED, reason: 'disabled' }
+      );
+    }
+    const { token } = startHook;
+    for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
+      const now = new Date();
+      let admission: Admission;
+      try {
+        admission = await atomically(async (session): Promise<Admission> => {
+          const recorded = await startHookDecisionsCollection.findOne(
+            { runId },
+            { projection: { _id: 0, outcome: 1, token: 1, conflictingRunId: 1 }, session }
+          );
+          const run = await runsCollection.findOne({ runId }, { projection: { _id: 1 }, session });
+          const holder = await hooksCollection.findOne(
+            { token, ...holdingToken(now) },
+            { projection: { _id: 0, runId: 1, hookId: 1 }, session }
+          );
+          const verdict = decideStartHookAdmission({
+            path,
+            runId,
+            startHook,
+            now: now.getTime(),
+            retentionLimitMs,
+            state: { recorded, runExists: run !== null, holder },
+          });
+          if (verdict.kind === 'existing') return verdict;
+          const decision = {
+            runId,
+            ...verdict.decision,
+            expireAt: new Date(startHookDecisionExpiresAt(runId)),
+          } as StartHookDecisionDocument;
+          if (verdict.kind === 'reject') {
+            // Written, not only read, so the holder's end or takeover
+            // write-conflicts with this refusal instead of committing past it.
+            await hooksCollection.updateOne(
+              { hookId: holder!.hookId },
+              { $inc: { receiveWrites: 1 } },
+              { session }
+            );
+            await startHookDecisionsCollection.insertOne(decision, { session });
+            return { kind: 'reject', error: verdict.error };
+          }
+          // A retained hook whose retention ran out still occupies the unique
+          // token index until this, or the TTL monitor, deletes it.
+          await hooksCollection.deleteOne({ token, releaseAt: { $lte: now } }, { session });
+          await startHookDecisionsCollection.insertOne(decision, { session });
+          const created = newRun(runId, data, now, verdict.echo);
+          await runsCollection.insertOne(stripUndefined(created.run) as WorkflowRunDocument, { session });
+          const hook: Hook = {
+            ...verdict.hook,
+            ownerId: 'mongodb-owner',
+            projectId: 'mongodb-project',
+            environment: 'development',
+            createdAt: now,
+            specVersion: created.run.specVersion,
+          };
+          await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
+          await eventsCollection.insertOne(created.eventDoc, { session });
+          return { kind: 'accept', run: created.run, event: toEvent(created.eventDoc) };
+        });
+      } catch (error) {
+        // Another writer took the decision, the run or the token first: decide again.
+        if (isMongoDuplicateKeyError(error)) continue;
+        throw error;
+      }
+      if (admission.kind === 'accept') return admission;
+      if (admission.kind === 'reject') throw admission.error;
+      const [run, first] = await Promise.all([
+        getRunById(runId),
+        eventsCollection.findOne({ runId, eventId: slotToEventId(FIRST_EVENT_SLOT) }),
+      ]);
+      if (!run || !first) throw new WorkflowRunNotFoundError(runId);
+      return { run, event: toEvent(first) };
+    }
+    throw new WorkflowWorldError(
+      `Could not admit run "${runId}" with its start Hook under contention`,
+      { status: 503 }
+    );
+  }
+
+  async function createRunEvent(
+    runId: string | null,
+    data: RunCreatedRequest,
+    resolveData: EventsResolveData,
+    path: 'run_created' | 'run_started' = 'run_created'
+  ): Promise<EventResult> {
+    const effectiveRunId = runId || `wrun_${generateUlid()}`;
+    const { startHook } = data.eventData;
+    // A start Hook candidate's age is judged by its admission, which refuses
+    // it with a code that stops the queued copy retrying.
+    if (runId && !startHook) {
+      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
+      if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
+    }
+    validateAttributeChanges(
+      Object.entries(data.eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+      { allowReservedAttributes: data.eventData.allowReservedAttributes === true }
+    );
+    if (startHook) {
+      const { run, event } = await admitStartHook(effectiveRunId, path, data, startHook);
+      return {
+        event: filterEvent(event, resolveData),
+        run: filterRun(run, entityResolveData(resolveData)),
+      };
+    }
+    const { run, eventDoc } = newRun(effectiveRunId, data, new Date());
     try {
       await atomically(async (session) => {
         await runsCollection.insertOne(stripUndefined(run) as WorkflowRunDocument, { session });
@@ -708,9 +851,11 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
                 attributes: startData.attributes,
                 allowReservedAttributes: startData.allowReservedAttributes,
                 encryptionPublicKey: startData.encryptionPublicKey,
+                startHook: startData.startHook,
               },
             },
-            resolveData
+            resolveData,
+            'run_started'
           );
         } catch (error) {
           if (!EntityConflictError.is(error)) throw error;
@@ -1179,6 +1324,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       // =======================================================================
       case 'hook_created': {
         const hookId = data.correlationId;
+        refuseStartHookCreate(runId, hookId);
         const { token } = data.eventData;
         // Without a transaction a takeover cannot be ordered against a
         // delivery to the victim, so a forced create is an ordinary one.

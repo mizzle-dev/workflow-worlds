@@ -6,11 +6,14 @@
  */
 
 import { atomicStartHookTests } from '@workflow-worlds/testing';
+import { START_HOOK_ADMISSION_DISABLED, WorkflowWorldError } from '@workflow/errors';
 import type { WorldCapabilities } from '@workflow/world';
 import { MongoClient } from 'mongodb';
-import { expect, test } from 'vitest';
+import { ulid } from 'ulid';
+import { afterAll, expect, test } from 'vitest';
 import { createWorld } from '../dist/index.js';
-import { createStorage } from './setup.js';
+import { createStorage as createMongoStorage } from '../dist/storage.js';
+import { createStorage, databaseName } from './setup.js';
 
 async function topologySupportsTransactions(uri: string): Promise<boolean> {
   const client = new MongoClient(uri);
@@ -33,17 +36,44 @@ async function worldCapabilities(): Promise<WorldCapabilities | undefined> {
 
 if (supportsTransactions) {
   let capabilities: WorldCapabilities | undefined;
+  // Its own MongoClient, so racing copies of a start come through separate connections.
+  let closeSecond: (() => Promise<void>) | undefined;
+  afterAll(() => closeSecond?.());
   atomicStartHookTests({
     name: 'mongodb',
     createStorage: async () => {
       capabilities = await worldCapabilities();
       return createStorage();
     },
-    createSecondStorage: createStorage,
+    createSecondStorage: async () => {
+      const second = await createMongoStorage({ mongoUrl: uri, databaseName });
+      closeSecond = second.close;
+      return { storage: second.storage };
+    },
     capabilities: () => capabilities,
+    retentionReadsAdvanceClock: true,
   });
 } else {
   test('does not declare atomicStartHook without transactions', async () => {
     expect((await worldCapabilities())?.atomicStartHook).toBeUndefined();
+  });
+
+  test('refuses a start Hook without transactions', async () => {
+    const { storage } = await createStorage();
+    const runId = `wrun_${ulid()}`;
+    const error = await storage.events
+      .create(runId, {
+        eventType: 'run_created',
+        eventData: {
+          deploymentId: 'dpl_test',
+          workflowName: 'start-hook-standalone',
+          input: new Uint8Array(),
+          startHook: { token: `standalone-${ulid()}` },
+        },
+      })
+      .catch((caught: unknown) => caught);
+    expect(WorkflowWorldError.is(error)).toBe(true);
+    expect(error).toMatchObject({ status: 503, code: START_HOOK_ADMISSION_DISABLED, reason: 'disabled' });
+    await expect(storage.runs.get(runId)).rejects.toThrow();
   });
 }
