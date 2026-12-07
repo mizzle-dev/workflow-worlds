@@ -53,3 +53,11 @@ export type { EventSourcingTestOptions } from './event-sourcing.js';
 
 export { slotIdentityTests } from './slot-identity.js';
 export type { SlotIdentityTestOptions } from './slot-identity.js';
+
+export {
+  fenceFirstTests,
+  spec9EventRulesTests,
+  snapshotOrderTests,
+  spec9QueueTests,
+} from './spec9.js';
+export type { Spec9StorageTestOptions, Spec9QueueTestOptions } from './spec9.js';

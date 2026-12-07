@@ -48,13 +48,17 @@ export function createWorld(config: StarterWorldConfig = {}): World {
   debug('Creating world with config:', config);
 
   const storage = createStorage();
-  const { queue, start: startQueue } = createQueue(config);
+  const { queue, start: startQueue, close: closeQueue } = createQueue(config);
   const streamer = createStreamer(config);
+  const capabilities = { inBandFence: true, maxConcurrency: true } as const;
 
   debug('Initialization complete');
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, {
+      inBandFence: capabilities.inBandFence,
+    }),
+    capabilities,
 
     // Spread all storage methods
     ...storage,
@@ -78,6 +82,10 @@ export function createWorld(config: StarterWorldConfig = {}): World {
      */
     async start(): Promise<void> {
       await startQueue();
+    },
+
+    async close(): Promise<void> {
+      await closeQueue();
     },
   };
 }
