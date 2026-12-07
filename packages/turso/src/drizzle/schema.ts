@@ -239,6 +239,8 @@ export const queueMessages = sqliteTable(
     idempotencyKey: text('idempotency_key'),
     status: text('status').default('pending'),
     lockToken: text('lock_token'),
+    // Failed deliveries so far. Migration 0004 converted the next delivery's
+    // number that the previous release kept here.
     attempt: integer('attempt').default(0),
     maxAttempts: integer('max_attempts').default(3),
     deliveryCount: integer('delivery_count').notNull().default(0),

@@ -330,10 +330,10 @@ export function createStorage(config: StorageConfig): Storage {
     if (!row) return undefined;
     if (!isFencedRunModel(runModel(toNumber(row.spec_version)))) return undefined;
     if (row.tail_id === null || row.tail_id === undefined) return undefined;
-    if (row.tail_ib === null || row.tail_ib === undefined) return undefined;
     const seq = eventIdToSlot(String(row.tail_id));
     if (seq === null) return undefined;
-    return { seq, seqInBand: Number(row.tail_ib) };
+    // Rows written before the count existed hold NULL: the creation's count.
+    return { seq, seqInBand: toNumber(row.tail_ib) ?? IN_BAND_SEQ_AT_RUN_CREATION };
   }
 
   function tripwireStatement(runId: string, expected: number): InStatement {
@@ -377,11 +377,9 @@ export function createStorage(config: StorageConfig): Storage {
       seqInBandArgs.push(IN_BAND_SEQ_AT_RUN_CREATION);
     } else if (opts.fencedRun === false) {
       seqInBandSql = 'NULL';
-    } else if (opts.inBand) {
-      seqInBandSql = `COALESCE((SELECT prev.seq_in_band FROM workflow_events prev WHERE prev.run_id = ? ORDER BY prev.event_id DESC LIMIT 1), 0) + 1`;
-      seqInBandArgs.push(opts.runId);
     } else {
-      seqInBandSql = `(SELECT prev.seq_in_band FROM workflow_events prev WHERE prev.run_id = ? ORDER BY prev.event_id DESC LIMIT 1)`;
+      // A run whose rows predate the count holds NULL: the creation's count.
+      seqInBandSql = `COALESCE((SELECT prev.seq_in_band FROM workflow_events prev WHERE prev.run_id = ? ORDER BY prev.event_id DESC LIMIT 1), ${IN_BAND_SEQ_AT_RUN_CREATION})${opts.inBand ? ' + 1' : ''}`;
       seqInBandArgs.push(opts.runId);
     }
     let where = '';

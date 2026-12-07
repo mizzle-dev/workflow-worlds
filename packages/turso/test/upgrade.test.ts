@@ -1,0 +1,152 @@
+/**
+ * A database written by the previous release (migrations 0000-0003), carried
+ * through this release's migrations: its runs keep a correct in-band count and
+ * its queued messages keep counting their attempts.
+ */
+
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createClient, type Client } from '@libsql/client';
+import { InBandSupersededError } from '@workflow/errors';
+import { FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
+import { encode } from 'cbor-x';
+import { drizzle } from 'drizzle-orm/libsql';
+import { migrate } from 'drizzle-orm/libsql/migrator';
+import { monotonicFactory } from 'ulid';
+import { afterAll, beforeAll, describe, expect, test } from 'vitest';
+import { createQueue } from '../dist/queue.js';
+import { createStorage } from '../dist/storage.js';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const migrationsFolder = join(__dirname, '..', 'src', 'drizzle', 'migrations');
+/** The last migration the previous release shipped. */
+const PREVIOUS_RELEASE_MIGRATIONS = 4;
+const generateUlid = monotonicFactory();
+
+let dir: string;
+let client: Client;
+
+async function migrateWith(folder: string): Promise<void> {
+  await migrate(drizzle(client), { migrationsFolder: folder, migrationsTable: 'workflow_migrations' });
+}
+
+/** A copy of the migrations folder that ends where the previous release ended. */
+function previousReleaseMigrations(): string {
+  const folder = join(dir, 'previous-migrations');
+  mkdirSync(join(folder, 'meta'), { recursive: true });
+  const journal = JSON.parse(readFileSync(join(migrationsFolder, 'meta', '_journal.json'), 'utf8'));
+  journal.entries = journal.entries.slice(0, PREVIOUS_RELEASE_MIGRATIONS);
+  for (const entry of journal.entries) {
+    cpSync(join(migrationsFolder, `${entry.tag}.sql`), join(folder, `${entry.tag}.sql`));
+  }
+  writeFileSync(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
+  return folder;
+}
+
+const runId = `wrun_${generateUlid()}`;
+const messageId = `msg_${generateUlid()}`;
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), 'turso-upgrade-'));
+  client = createClient({ url: `file:${join(dir, 'workflow.db')}` });
+  await migrateWith(previousReleaseMigrations());
+
+  const now = new Date().toISOString();
+  await client.batch(
+    [
+      {
+        sql: `INSERT INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, attributes, spec_version, created_at, updated_at)
+              VALUES (?, 'dpl_upgrade', 'upgrade', 'pending', ?, ?, 8, ?, ?)`,
+        args: [runId, encode([]), encode({}), now, now],
+      },
+      {
+        sql: `INSERT INTO workflow_events (run_id, event_id, type, payload, spec_version, created_at)
+              VALUES (?, ?, 'run_created', ?, 8, ?)`,
+        args: [
+          runId,
+          slotToEventId(FIRST_EVENT_SLOT),
+          encode({ eventData: { deploymentId: 'dpl_upgrade', workflowName: 'upgrade', input: [] } }),
+          now,
+        ],
+      },
+      // The previous release stored only `attempt`, the number of the next
+      // delivery: 2 after one failed delivery.
+      {
+        sql: `INSERT INTO queue_messages (message_id, queue_name, payload, status, attempt, max_attempts, not_before, created_at)
+              VALUES (?, '__wkf_workflow_upgrade', ?, 'pending', 2, 3, ?, ?)`,
+        args: [messageId, JSON.stringify({ runId, runSpecVersion: 8 }), now, now],
+      },
+    ],
+    'write'
+  );
+
+  await migrateWith(migrationsFolder);
+});
+
+afterAll(() => {
+  client.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe('turso upgrade from the previous release', () => {
+  test('a run written before the in-band count existed counts its in-band writes', async () => {
+    const storage = createStorage({ client });
+    expect((await storage.events.list({ runId })).snapshot).toEqual({ seq: 1, seqInBand: 1 });
+
+    const started = await storage.events.create(
+      runId,
+      { eventType: 'run_started', specVersion: 8 },
+      { inBand: true, expectedSeqInBand: 1 }
+    );
+    expect(started.allocated).toBe(1);
+    expect((await storage.events.list({ runId })).snapshot).toEqual({ seq: 2, seqInBand: 2 });
+
+    const stale = await storage.events
+      .create(
+        runId,
+        {
+          eventType: 'step_created',
+          correlationId: 'step_stale',
+          specVersion: 8,
+          eventData: { stepName: 'upgrade/step', input: [] },
+        },
+        { inBand: true, expectedSeqInBand: 1 }
+      )
+      .catch((error) => error);
+    expect(InBandSupersededError.is(stale)).toBe(true);
+    expect((await storage.events.list({ runId })).data).toHaveLength(2);
+  });
+
+  test('a message that failed before the upgrade keeps counting its attempts', async () => {
+    const deliveries: Array<{ messageId: string; attempt: number; deliveryCount: number }> = [];
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      deliveries.push({
+        messageId: String(req.headers['x-vqs-message-id']),
+        attempt: Number(req.headers['x-vqs-message-attempt']),
+        deliveryCount: Number(req.headers['x-vqs-message-delivery-count']),
+      });
+      req.resume();
+      res.writeHead(200).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { start, close } = createQueue({
+      client,
+      baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      pollIntervalMs: 10,
+    });
+    try {
+      await start();
+      for (let poll = 0; poll < 500 && deliveries.length === 0; poll++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(deliveries).toEqual([{ messageId, attempt: 2, deliveryCount: 2 }]);
+    } finally {
+      await close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
