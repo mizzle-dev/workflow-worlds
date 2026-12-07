@@ -2,7 +2,9 @@
  * Turso Queue Implementation
  *
  * Implements the Queue interface using Turso/libSQL for message persistence
- * and polling-based message processing with TTL-based idempotency.
+ * and polling-based message processing, with spec 9 per-run orchestrator
+ * serialization, lease-backed delivery counting, handoffs, backoff, and
+ * live-message deduplication.
  *
  * Key behavior:
  * - queue() stores messages in the database
@@ -21,10 +23,22 @@ import {
   type ValidQueueName,
 } from '@workflow/world';
 import { z } from 'zod';
+import {
+  attemptOf,
+  classifyMessage,
+  dedupeMode,
+  failureBackoffMs,
+  interpretHandlerResult,
+  normalizeHandlerTimeoutSeconds,
+  parseTimeoutSecondsBody,
+  type HandlerResult,
+} from './spec9.js';
 import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from './utils.js';
 
 const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
 
+const LEASE_DURATION_MS = 60_000;
+const LEASE_RENEW_INTERVAL_MS = 20_000;
 
 /**
  * Configuration for the queue.
@@ -48,13 +62,13 @@ export interface QueueConfig {
   concurrency?: number;
 
   /**
-   * Idempotency TTL in milliseconds.
+   * Idempotency TTL in milliseconds (spec <= 8 / unstamped keyed sends).
    * Default: 5000 (5 seconds)
    */
   idempotencyTtlMs?: number;
 
   /**
-   * Maximum retry attempts.
+   * Maximum retry attempts for legacy (spec <= 8) messages.
    * Default: 3
    */
   maxRetries?: number;
@@ -82,17 +96,6 @@ function getBaseUrl(configBaseUrl?: string): string {
 }
 
 /**
- * Calculate exponential backoff delay with jitter.
- */
-function calculateBackoffDelay(attempt: number): number {
-  const baseDelay = 1000;
-  const maxDelay = 60000;
-  const delay = Math.min(baseDelay * Math.pow(2, attempt - 1), maxDelay);
-  const jitter = delay * 0.2 * (Math.random() * 2 - 1);
-  return Math.round(delay + jitter);
-}
-
-/**
  * Creates the Queue implementation using Turso/libSQL.
  */
 export function createQueue(config: QueueConfig): {
@@ -102,7 +105,7 @@ export function createQueue(config: QueueConfig): {
 } {
   const { client } = config;
 
-  // Track recently queued idempotency keys with their results (in-memory for speed).
+  // Spec <= 8 / unstamped keyed sends: 5 s TTL dedupe in memory.
   const recentlyQueuedKeys = new Map<
     string,
     { messageId: MessageId; timestamp: number }
@@ -114,41 +117,63 @@ export function createQueue(config: QueueConfig): {
   // Concurrency control
   const maxConcurrency = config.concurrency ?? 20;
   let currentConcurrency = 0;
-  const waitQueue: Array<() => void> = [];
-
-  async function acquireConcurrency(): Promise<void> {
-    if (currentConcurrency < maxConcurrency) {
-      currentConcurrency++;
-      return;
-    }
-    return new Promise((resolve) => {
-      waitQueue.push(resolve);
-    });
-  }
-
-  function releaseConcurrency(): void {
-    const next = waitQueue.shift();
-    if (next) {
-      next();
-    } else {
-      currentConcurrency--;
-    }
-  }
 
   // Worker state
   let isRunning = false;
   let isShuttingDown = false;
   let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+  let repollRequested = false;
+  const leaseIntervals = new Set<ReturnType<typeof setInterval>>();
+
+  function schedulePoll(delayMs: number): void {
+    if (!isRunning || isShuttingDown) return;
+    if (pollTimeout !== null) {
+      clearTimeout(pollTimeout);
+    }
+    pollTimeout = setTimeout(() => {
+      pollTimeout = null;
+      void pollAndProcess();
+    }, delayMs);
+  }
+
+  function kickPoll(): void {
+    if (!isRunning || isShuttingDown) return;
+    if (pollTimeout !== null) {
+      schedulePoll(0);
+    } else {
+      repollRequested = true;
+    }
+  }
 
   /**
-   * Process a single message.
+   * Process a single claimed message.
    */
   async function processMessage(
     messageId: MessageId,
     queueName: ValidQueueName,
     payload: string,
-    attempt: number
+    failures: number,
+    deliveryCount: number,
+    handoffs: number
   ): Promise<void> {
+    const cls = classifyMessage(parseQueueMessage(payload));
+    const attempt = attemptOf({ deliveryCount, handoffs });
+
+    const renewLease = setInterval(() => {
+      if (isShuttingDown) return;
+      const nextLease = new Date(Date.now() + LEASE_DURATION_MS).toISOString();
+      void client
+        .execute({
+          sql: `UPDATE queue_messages
+                SET lease_until = ?
+                WHERE message_id = ? AND status = 'processing' AND delivery_count = ?`,
+          args: [nextLease, messageId, deliveryCount],
+        })
+        .catch((err) => debug('Lease renewal error:', err));
+    }, LEASE_RENEW_INTERVAL_MS);
+    leaseIntervals.add(renewLease);
+
+    let result: HandlerResult;
     try {
       const response = await fetch(
         `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
@@ -159,165 +184,200 @@ export function createQueue(config: QueueConfig): {
             'x-vqs-queue-name': queueName,
             'x-vqs-message-id': messageId,
             'x-vqs-message-attempt': String(attempt),
+            'x-vqs-message-delivery-count': String(deliveryCount),
           },
           body: payload,
         }
       );
 
       if (response.ok) {
-        // Mark message as completed
-        await client.execute({
-          sql: `UPDATE queue_messages SET status = 'completed', processed_at = ? WHERE message_id = ?`,
-          args: [new Date().toISOString(), messageId],
-        });
-        return;
-      }
-
-      const text = await response.text();
-
-      // Check for retry request (503 with timeoutSeconds)
-      if (response.status === 503) {
-        try {
-          const { timeoutSeconds } = JSON.parse(text);
-          if (typeof timeoutSeconds === 'number' && timeoutSeconds >= 0) {
-            // Reschedule without counting as failure
-            const notBefore = new Date(Date.now() + timeoutSeconds * 1000).toISOString();
-            await client.execute({
-              sql: `UPDATE queue_messages SET status = 'pending', not_before = ? WHERE message_id = ?`,
-              args: [notBefore, messageId],
-            });
-            return;
-          }
-        } catch {
-          // Not a valid retry response
+        result = { ok: true };
+      } else {
+        const text = await response.text();
+        if (response.status === 503) {
+          const timeoutSeconds = parseTimeoutSecondsBody(text);
+          result =
+            timeoutSeconds !== undefined ? { ok: true, timeoutSeconds } : { ok: false };
+        } else {
+          debug('Message processing failed:', {
+            messageId,
+            queueName,
+            status: response.status,
+            attempt,
+            deliveryCount,
+          });
+          result = { ok: false };
         }
       }
-
-      // Failed - schedule retry or mark as failed
-      if (attempt >= MAX_RETRIES) {
-        await client.execute({
-          sql: `UPDATE queue_messages SET status = 'failed', processed_at = ?, attempt = ? WHERE message_id = ?`,
-          args: [new Date().toISOString(), attempt, messageId],
-        });
-      } else {
-        const delay = calculateBackoffDelay(attempt);
-        const notBefore = new Date(Date.now() + delay).toISOString();
-        await client.execute({
-          sql: `UPDATE queue_messages SET status = 'pending', not_before = ?, attempt = ? WHERE message_id = ?`,
-          args: [notBefore, attempt + 1, messageId],
-        });
-      }
-
-      debug('Message processing failed:', {
-        messageId,
-        queueName,
-        status: response.status,
-        attempt,
-      });
     } catch (err) {
-      // Network error - schedule retry
       debug('Network error:', err);
-
-      if (attempt >= MAX_RETRIES) {
-        await client.execute({
-          sql: `UPDATE queue_messages SET status = 'failed', processed_at = ?, attempt = ? WHERE message_id = ?`,
-          args: [new Date().toISOString(), attempt, messageId],
-        });
-      } else {
-        const delay = calculateBackoffDelay(attempt);
-        const notBefore = new Date(Date.now() + delay).toISOString();
-        await client.execute({
-          sql: `UPDATE queue_messages SET status = 'pending', not_before = ?, attempt = ? WHERE message_id = ?`,
-          args: [notBefore, attempt + 1, messageId],
-        });
-      }
+      result = { ok: false };
+    } finally {
+      clearInterval(renewLease);
+      leaseIntervals.delete(renewLease);
     }
+
+    const outcome = interpretHandlerResult(cls, result);
+
+    if (outcome.kind === 'ack') {
+      await client.execute({
+        sql: `UPDATE queue_messages
+              SET status = 'completed', lease_until = NULL, processed_at = ?
+              WHERE message_id = ? AND delivery_count = ?`,
+        args: [new Date().toISOString(), messageId, deliveryCount],
+      });
+      return;
+    }
+
+    if (outcome.kind === 'handoff') {
+      await client.execute({
+        sql: `UPDATE queue_messages
+              SET status = 'pending', lease_until = NULL, not_before = ?, handoffs = handoffs + 1
+              WHERE message_id = ? AND delivery_count = ?`,
+        args: [new Date().toISOString(), messageId, deliveryCount],
+      });
+      return;
+    }
+
+    if (outcome.kind === 'redeliver') {
+      const notBefore = new Date(Date.now() + outcome.delayMs).toISOString();
+      await client.execute({
+        sql: `UPDATE queue_messages
+              SET status = 'pending', lease_until = NULL, not_before = ?
+              WHERE message_id = ? AND delivery_count = ?`,
+        args: [notBefore, messageId, deliveryCount],
+      });
+      return;
+    }
+
+    const nextFailures = failures + 1;
+    const backoff =
+      cls.kind === 'legacy' && config.maxRetries !== undefined
+        ? nextFailures >= MAX_RETRIES
+          ? 'give-up'
+          : 0
+        : failureBackoffMs(cls, nextFailures);
+
+    if (backoff === 'give-up') {
+      await client.execute({
+        sql: `UPDATE queue_messages
+              SET status = 'failed', lease_until = NULL, processed_at = ?, attempt = ?
+              WHERE message_id = ? AND delivery_count = ?`,
+        args: [new Date().toISOString(), nextFailures, messageId, deliveryCount],
+      });
+      debug('Max retries reached for:', { messageId, queueName, failures: nextFailures });
+      return;
+    }
+
+    const notBefore = new Date(Date.now() + backoff).toISOString();
+    await client.execute({
+      sql: `UPDATE queue_messages
+            SET status = 'pending', lease_until = NULL, not_before = ?, attempt = ?
+            WHERE message_id = ? AND delivery_count = ?`,
+      args: [notBefore, nextFailures, messageId, deliveryCount],
+    });
   }
 
   /**
-   * Poll for and process pending messages.
-   * Claims messages with a single atomic UPDATE so concurrent pollers never take the same one.
+   * Poll for and claim one ready message in a single atomic statement.
+   * Enforces the per-run orchestrator gate and recovers expired leases.
    */
   async function pollAndProcess(): Promise<void> {
     if (!isRunning || isShuttingDown) {
       return;
     }
+    repollRequested = false;
+
+    if (currentConcurrency >= maxConcurrency) {
+      schedulePoll(POLL_INTERVAL_MS);
+      return;
+    }
+
     let claimed = false;
 
     try {
-      const now = new Date().toISOString();
+      const nowMs = Date.now();
+      const nowStr = new Date(nowMs).toISOString();
+      const leaseUntil = new Date(nowMs + LEASE_DURATION_MS).toISOString();
 
-      // Claim one ready message in a single statement. A single UPDATE is
-      // atomic on its own, and unlike `client.transaction()` it does not hand
-      // the connection off and open a new one on the next poll.
       const result = await client.execute({
-        sql: `UPDATE queue_messages SET status = 'processing'
+        sql: `UPDATE queue_messages
+              SET status = 'processing',
+                  delivery_count = delivery_count + 1,
+                  lease_until = ?
               WHERE message_id = (
-                SELECT message_id FROM queue_messages
-                WHERE status = 'pending' AND (not_before IS NULL OR not_before <= ?)
-                ORDER BY created_at ASC
+                SELECT m.message_id FROM queue_messages m
+                WHERE (
+                    (m.status = 'pending' AND (m.not_before IS NULL OR m.not_before <= ?))
+                    OR (m.status = 'processing' AND m.lease_until IS NOT NULL AND m.lease_until < ?)
+                  )
+                  AND (
+                    m.gate_run_id IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1 FROM queue_messages p
+                      WHERE p.gate_run_id = m.gate_run_id
+                        AND p.message_id <> m.message_id
+                        AND p.status = 'processing'
+                        AND p.lease_until >= ?
+                    )
+                  )
+                ORDER BY m.created_at ASC
                 LIMIT 1
-              ) AND status = 'pending'
-              RETURNING message_id, queue_name, payload, attempt`,
-        args: [now],
+              )
+              RETURNING message_id, queue_name, payload, attempt, delivery_count, handoffs`,
+        args: [leaseUntil, nowStr, nowStr, nowStr],
       });
-      let messageId: MessageId | null = null;
-      let queueName: ValidQueueName | null = null;
-      let payload: string | null = null;
-      let attempt = 1;
+
       if (result.rows.length > 0) {
         const row = result.rows[0];
-        messageId = row.message_id as MessageId;
-        queueName = row.queue_name as ValidQueueName;
-        payload = row.payload as string;
-        attempt = (row.attempt as number) || 1;
-      }
+        const messageId = row.message_id as MessageId;
+        const queueName = row.queue_name as ValidQueueName;
+        const payload = row.payload as string;
+        const failures = Number(row.attempt ?? 0);
+        const deliveryCount = Number(row.delivery_count ?? 1);
+        const handoffs = Number(row.handoffs ?? 0);
 
-      // Process outside the claim so the database is not held during delivery
-      if (messageId && queueName && payload) {
         claimed = true;
-        await acquireConcurrency();
-        processMessage(messageId, queueName, payload, attempt)
+        currentConcurrency += 1;
+        void processMessage(messageId, queueName, payload, failures, deliveryCount, handoffs)
           .catch((err) => {
             debug('Error processing message:', err);
           })
           .finally(() => {
-            releaseConcurrency();
+            currentConcurrency -= 1;
+            kickPoll();
           });
       }
     } catch (err) {
       debug('Poll error:', err);
     }
 
-    // Schedule next poll. Poll again right away after claiming a message, so a
-    // backlog drains at the concurrency limit rather than one per interval.
+    // Drain ready backlogs at the concurrency limit without waiting a full poll interval.
     if (isRunning && !isShuttingDown) {
-      pollTimeout = setTimeout(pollAndProcess, claimed ? 0 : POLL_INTERVAL_MS);
+      schedulePoll(claimed || repollRequested ? 0 : POLL_INTERVAL_MS);
     }
   }
 
   const queue: Queue = {
-    /**
-     * Returns a unique identifier for this deployment.
-     */
     async getDeploymentId(): Promise<string> {
       return process.env.DEPLOYMENT_ID ?? 'dpl_turso';
     },
 
-    /**
-     * Enqueues a message for processing.
-     * Messages are stored in the database and will be processed when start() is called.
-     */
     async queue(
       queueName: ValidQueueName,
       message: QueuePayload,
       opts?: QueueOptions
     ): Promise<{ messageId: MessageId }> {
+      if (!WORKFLOW_QUEUE_NAME.test(queueName)) {
+        throw new Error(`Unknown queue prefix in: ${queueName}`);
+      }
+
+      const cls = classifyMessage(message);
+      const mode = dedupeMode(cls, opts?.idempotencyKey);
       const now = Date.now();
 
-      // Check idempotency with TTL - only dedupe truly concurrent messages.
-      if (opts?.idempotencyKey) {
-        const existing = recentlyQueuedKeys.get(opts.idempotencyKey);
+      if (mode === 'ttl-5s') {
+        const existing = recentlyQueuedKeys.get(opts!.idempotencyKey!);
         if (existing && now - existing.timestamp < IDEMPOTENCY_TTL_MS) {
           return { messageId: existing.messageId };
         }
@@ -325,56 +385,74 @@ export function createQueue(config: QueueConfig): {
 
       const messageId = `msg_${generateUlid()}` as MessageId;
       const serialized = stringifyQueueMessage(message);
-      const nowStr = new Date().toISOString();
-      // A wait continuation is an ordinary message delivered after a delay.
+      const nowStr = new Date(now).toISOString();
       const notBefore =
         opts?.delaySeconds && opts.delaySeconds > 0
           ? new Date(now + opts.delaySeconds * 1000).toISOString()
           : nowStr;
+      const gateRunId = cls.kind === 'orchestrator9' ? cls.runId : null;
+      const liveKey = mode === 'while-live' ? opts!.idempotencyKey! : null;
 
-      // Validate queue type
-      if (!WORKFLOW_QUEUE_NAME.test(queueName)) {
-        throw new Error(`Unknown queue prefix in: ${queueName}`);
-      }
-
-      // Insert into database
-      try {
-        await client.execute({
-          sql: `INSERT INTO queue_messages
-                (message_id, queue_name, payload, idempotency_key, status, attempt, max_attempts, not_before, created_at)
-                VALUES (?, ?, ?, ?, 'pending', 1, ?, ?, ?)`,
-          args: [
-            messageId,
-            queueName,
-            serialized,
-            opts?.idempotencyKey ?? null,
-            MAX_RETRIES,
-            notBefore,
-            nowStr,
-          ] as InValue[],
-        });
-      } catch (error) {
-        // If duplicate idempotency key, find the existing message
-        if (opts?.idempotencyKey) {
+      if (mode === 'while-live') {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const inserted = await client.execute({
+            sql: `INSERT INTO queue_messages
+                  (message_id, queue_name, payload, idempotency_key, status, attempt, max_attempts, delivery_count, handoffs, gate_run_id, lease_until, live_key, not_before, created_at)
+                  VALUES (?, ?, ?, ?, 'pending', 0, ?, 0, 0, ?, NULL, ?, ?, ?)
+                  ON CONFLICT DO NOTHING
+                  RETURNING message_id`,
+            args: [
+              messageId,
+              queueName,
+              serialized,
+              opts?.idempotencyKey ?? null,
+              MAX_RETRIES,
+              gateRunId,
+              liveKey,
+              notBefore,
+              nowStr,
+            ] as InValue[],
+          });
+          if (inserted.rows.length > 0) {
+            if (!opts?.delaySeconds || opts.delaySeconds <= 0) {
+              kickPoll();
+            }
+            return { messageId };
+          }
           const existing = await client.execute({
-            sql: `SELECT message_id FROM queue_messages WHERE idempotency_key = ? AND status = 'pending'`,
-            args: [opts.idempotencyKey],
+            sql: `SELECT message_id FROM queue_messages
+                  WHERE live_key = ? AND status IN ('pending', 'processing')
+                  LIMIT 1`,
+            args: [liveKey],
           });
           if (existing.rows.length > 0) {
-            const existingId = existing.rows[0].message_id as MessageId;
-            return { messageId: existingId };
+            return { messageId: existing.rows[0].message_id as MessageId };
           }
         }
-        throw error;
       }
 
-      // Track for short-term deduplication
-      if (opts?.idempotencyKey) {
-        recentlyQueuedKeys.set(opts.idempotencyKey, {
+      await client.execute({
+        sql: `INSERT INTO queue_messages
+              (message_id, queue_name, payload, idempotency_key, status, attempt, max_attempts, delivery_count, handoffs, gate_run_id, lease_until, live_key, not_before, created_at)
+              VALUES (?, ?, ?, ?, 'pending', 0, ?, 0, 0, ?, NULL, ?, ?, ?)`,
+        args: [
+          messageId,
+          queueName,
+          serialized,
+          opts?.idempotencyKey ?? null,
+          MAX_RETRIES,
+          gateRunId,
+          liveKey,
+          notBefore,
+          nowStr,
+        ] as InValue[],
+      });
+
+      if (mode === 'ttl-5s') {
+        recentlyQueuedKeys.set(opts!.idempotencyKey!, {
           messageId,
           timestamp: now,
         });
-        // Clean up old entries periodically
         if (recentlyQueuedKeys.size > 1000) {
           const cutoff = now - IDEMPOTENCY_TTL_MS;
           for (const [key, value] of recentlyQueuedKeys) {
@@ -385,18 +463,20 @@ export function createQueue(config: QueueConfig): {
         }
       }
 
+      if (!opts?.delaySeconds || opts.delaySeconds <= 0) {
+        kickPoll();
+      }
+
       return { messageId };
     },
 
-    /**
-     * Creates an HTTP request handler for processing queued messages.
-     */
     createQueueHandler(
       prefix: QueuePrefix,
       handler: (
         message: unknown,
         meta: {
           attempt: number;
+          deliveryCount?: number;
           queueName: ValidQueueName;
           messageId: MessageId;
         }
@@ -406,6 +486,7 @@ export function createQueue(config: QueueConfig): {
         'x-vqs-queue-name': z.string(),
         'x-vqs-message-id': z.string(),
         'x-vqs-message-attempt': z.coerce.number(),
+        'x-vqs-message-delivery-count': z.coerce.number().int().positive().optional(),
       });
 
       return async (req: Request): Promise<Response> => {
@@ -427,6 +508,7 @@ export function createQueue(config: QueueConfig): {
         const queueName = headers.data['x-vqs-queue-name'] as ValidQueueName;
         const messageId = headers.data['x-vqs-message-id'] as MessageId;
         const attempt = headers.data['x-vqs-message-attempt'];
+        const deliveryCount = headers.data['x-vqs-message-delivery-count'] ?? attempt;
 
         if (!queueName.startsWith(prefix)) {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
@@ -435,16 +517,16 @@ export function createQueue(config: QueueConfig): {
         const body = parseQueueMessage(await req.text());
 
         try {
-          const result = (await handler(body, { attempt, queueName, messageId })) as
-            | { timeoutSeconds?: unknown }
-            | undefined;
+          const result = await handler(body, {
+            attempt,
+            deliveryCount,
+            queueName,
+            messageId,
+          });
 
-          // The handler asks for a redelivery after a delay (0 is "now").
-          if (typeof result?.timeoutSeconds === 'number' && result.timeoutSeconds >= 0) {
-            return Response.json(
-              { timeoutSeconds: result.timeoutSeconds },
-              { status: 503 }
-            );
+          const timeoutSeconds = normalizeHandlerTimeoutSeconds(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
 
           return Response.json({ ok: true });
@@ -459,10 +541,6 @@ export function createQueue(config: QueueConfig): {
   return {
     queue,
 
-    /**
-     * Starts the queue worker that processes pending messages.
-     * Without calling start(), messages are stored but not processed.
-     */
     async start(): Promise<void> {
       if (isRunning) {
         debug('Queue already running');
@@ -473,14 +551,10 @@ export function createQueue(config: QueueConfig): {
       isRunning = true;
       isShuttingDown = false;
 
-      // Start polling
-      pollAndProcess();
+      void pollAndProcess();
       debug('Queue worker started');
     },
 
-    /**
-     * Gracefully stops the queue worker.
-     */
     async close(): Promise<void> {
       if (!isRunning) {
         return;
@@ -489,17 +563,25 @@ export function createQueue(config: QueueConfig): {
       debug('Stopping queue worker...');
       isShuttingDown = true;
 
-      // Clear poll timeout
-      if (pollTimeout) {
+      if (pollTimeout !== null) {
         clearTimeout(pollTimeout);
         pollTimeout = null;
       }
 
-      // Wait for in-flight messages to complete (with timeout)
-      const deadline = Date.now() + 30000;
-      while (currentConcurrency > 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 100));
+      for (const interval of leaseIntervals) {
+        clearInterval(interval);
       }
+      leaseIntervals.clear();
+
+      const deadline = Date.now() + 30_000;
+      while (currentConcurrency > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      for (const interval of leaseIntervals) {
+        clearInterval(interval);
+      }
+      leaseIntervals.clear();
 
       isRunning = false;
       debug('Queue worker stopped');

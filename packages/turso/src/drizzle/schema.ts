@@ -14,6 +14,7 @@ import {
   uniqueIndex,
   customType,
   primaryKey,
+  check,
 } from 'drizzle-orm/sqlite-core';
 import { encode, decode } from 'cbor-x';
 import { sql } from 'drizzle-orm';
@@ -137,6 +138,7 @@ export const events = sqliteTable(
     // Full event payload as CBOR (preserves Date in eventData.resumeAt)
     payload: Cbor<Record<string, unknown>>()('payload'),
     specVersion: integer('spec_version'),
+    seqInBand: integer('seq_in_band'),
 
     createdAt: text('created_at').notNull(),
   },
@@ -150,9 +152,24 @@ export const events = sqliteTable(
     uniqueIndex('idx_events_entity_creation')
       .on(table.runId, table.correlationId, table.eventType)
       .where(
-        sql`${table.eventType} IN ('step_created', 'hook_created', 'wait_created', 'wait_completed') AND ${table.specVersion} IS NOT NULL`
+        sql`(${table.eventType} = 'hook_created' AND ${table.specVersion} IS NOT NULL) OR (${table.eventType} IN ('step_created', 'wait_created', 'wait_completed') AND ${table.specVersion} IS NOT NULL AND ${table.specVersion} < 9)`
       ),
   ]
+);
+
+// =============================================================================
+// Fence Tripwire
+// =============================================================================
+
+// Never holds a row. Fenced write batches prepend an INSERT into this table
+// when the run's in-band count differs from expected; the CHECK aborts and
+// rolls back the whole batch.
+export const fenceTripwire = sqliteTable(
+  'workflow_fence_tripwire',
+  {
+    refused: integer('refused').notNull(),
+  },
+  (table) => [check('in_band_superseded', sql`${table.refused} = 0`)]
 );
 
 // =============================================================================
@@ -220,15 +237,23 @@ export const queueMessages = sqliteTable(
     lockToken: text('lock_token'),
     attempt: integer('attempt').default(0),
     maxAttempts: integer('max_attempts').default(3),
+    deliveryCount: integer('delivery_count').notNull().default(0),
+    handoffs: integer('handoffs').notNull().default(0),
+    gateRunId: text('gate_run_id'),
+    leaseUntil: text('lease_until'),
+    liveKey: text('live_key'),
     notBefore: text('not_before'),
     createdAt: text('created_at').notNull(),
     processedAt: text('processed_at'),
   },
   (table) => [
     index('idx_queue_pending').on(table.queueName, table.status, table.notBefore),
-    // Unique idempotency key for pending messages only
-    // Note: SQLite doesn't support partial unique indexes via Drizzle,
-    // we'll handle idempotency in application code
+    index('idx_queue_gate').on(table.gateRunId, table.status),
+    uniqueIndex('idx_queue_live_key')
+      .on(table.liveKey)
+      .where(
+        sql`${table.liveKey} IS NOT NULL AND ${table.status} IN ('pending', 'processing')`
+      ),
   ]
 );
 
