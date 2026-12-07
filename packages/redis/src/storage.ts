@@ -20,6 +20,7 @@ import type {
   AnyEventRequest,
   CreateEventParams,
   Event,
+  EventLogSnapshot,
   EventResult,
   EventsResolveData,
   Hook,
@@ -40,15 +41,15 @@ import {
   entityResolveData,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
-  isLegacySpecVersion,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
-  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   stripEventDataRefs,
   TERMINAL_STEP_STATUSES,
   TERMINAL_WORKFLOW_RUN_STATUSES,
@@ -65,7 +66,23 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type { Redis } from 'ioredis';
-import { commit, type EventAppend, type Guard, type Op } from './commit.js';
+import { commit, type EventAppend, type FencePlan, type Guard, type Op } from './commit.js';
+import {
+  eventTime,
+  fenceFor,
+  isFencedRunModel,
+  isStepOrWaitEvent,
+  parseFence,
+  refuseStaleFirst,
+  resilientStartRefusal,
+  runModel,
+  SPEC9_NEEDS_LIVE_RUN,
+  spec9AppendRefusal,
+  stepStartAttempt,
+  supersededError,
+  type Fence,
+} from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import {
   serializeForRedis,
   deserializeFromRedis,
@@ -124,10 +141,6 @@ function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = event as Event & { eventData?: unknown };
-    return rest as Event;
-  }
   return stripEventDataRefs(event, resolveData);
 }
 
@@ -164,6 +177,7 @@ export async function createStorage(options: {
     eventsHash: (runId: string) => `${prefix}:ev:${runId}`,
     eventsIdx: (runId: string) => `${prefix}:ev:idx:${runId}`,
     eventsSeq: (runId: string) => `${prefix}:ev:seq:${runId}`,
+    eventsInBand: (runId: string) => `${prefix}:ev:ib:${runId}`,
     eventsCorrelation: (runId: string, correlationId: string) =>
       `${prefix}:ev:corr:${runId}:${correlationId}`,
     // Events written before positional IDs: a Sorted Set of whole events.
@@ -180,6 +194,9 @@ export async function createStorage(options: {
     waitPrefix: (runId: string) => `${prefix}:waits:${runId}:`,
     wait: (runId: string, waitId: string) => `${prefix}:waits:${runId}:${waitId}`,
     waitsIdxRun: (runId: string) => `${prefix}:waits:idx:run:${runId}`,
+
+    // Rate limit keys, shared by every run: a hash holding `tat`
+    rateLimit: (key: string) => `${prefix}:rate:${key}`,
   };
 
   async function readHash<T>(key: string): Promise<T | null> {
@@ -231,19 +248,46 @@ export async function createStorage(options: {
     };
   }
 
+  async function readSnapshot(runId: string): Promise<EventLogSnapshot | undefined> {
+    const [seq, ib] = await redis.mget(keys.eventsSeq(runId), keys.eventsInBand(runId));
+    if (ib === null) return undefined;
+    return {
+      seq: seq === null ? 0 : Number(seq),
+      seqInBand: Number(ib),
+    };
+  }
+
+  function fencePlanFor(runId: string, fence: Fence): FencePlan | undefined {
+    if (fence.kind !== 'in-band') return undefined;
+    return {
+      k: keys.eventsInBand(runId),
+      seqK: keys.eventsSeq(runId),
+      expected: fence.expectedSeqInBand,
+    };
+  }
+
   /**
    * Commits a plan, or throws {@link Retry} when a guard no longer holds.
-   * Returns the committed event when the plan appended one.
+   * A fence mismatch throws `InBandSupersededError` immediately without retrying.
    */
   async function commitOrRetry(
     runId: string,
-    plan: { guards: Guard[]; ops: Op[]; event?: EventAppend },
+    plan: { guards: Guard[]; ops: Op[]; event?: EventAppend; events?: EventAppend[]; fence?: FencePlan },
     eventBody?: Record<string, unknown>
-  ): Promise<Event | undefined> {
+  ): Promise<{ event?: Event; allocated: number }> {
     const result = await commit(redis, plan);
-    if (!result.ok) throw new Retry();
-    if (!result.eventId || !eventBody) return undefined;
-    return { ...eventBody, runId, eventId: result.eventId } as Event;
+    if (!result.ok) {
+      if ('superseded' in result) {
+        throw supersededError(runId, plan.fence!.expected, result.superseded);
+      }
+      throw new Retry();
+    }
+    const allocated = result.eventIds.length;
+    const event =
+      result.eventId && eventBody
+        ? ({ ...eventBody, runId, eventId: result.eventId } as Event)
+        : undefined;
+    return { event, allocated };
   }
 
   /**
@@ -425,12 +469,12 @@ export async function createStorage(options: {
         specVersion: data.specVersion ?? SPEC_VERSION_CURRENT,
         createdAt: now,
       };
-      const event = await commitOrRetry(
+      const { event, allocated } = await commitOrRetry(
         run.runId,
         { guards: [], ops: [], event: eventAppend(run.runId, body, data.correlationId) },
         body
       );
-      return { event: filterEvent(event!, resolveData) };
+      return { event: filterEvent(event!, resolveData), allocated };
     }
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
@@ -478,12 +522,24 @@ export async function createStorage(options: {
       specVersion,
       createdAt: now,
     };
+    const ops: Op[] = [
+      ...newRunOps(run),
+      ...(isFencedRunModel(runModel(specVersion))
+        ? [
+            {
+              o: 'set' as const,
+              k: keys.eventsInBand(effectiveRunId),
+              v: String(IN_BAND_SEQ_AT_RUN_CREATION),
+            },
+          ]
+        : []),
+    ];
     const result = await commit(redis, {
       guards: [
         { t: 'absent', k: keys.run(effectiveRunId) },
         { t: 'absent', k: keys.eventsSeq(effectiveRunId) },
       ],
-      ops: newRunOps(run),
+      ops,
       event: eventAppend(effectiveRunId, body, data.correlationId),
     });
     if (!result.ok) {
@@ -493,7 +549,328 @@ export async function createStorage(options: {
     return {
       event: filterEvent(event, resolveData),
       run: filterRun(run, entityResolveData(resolveData)),
+      allocated: result.eventIds.length,
     };
+  }
+
+  async function appendStepOrWait9(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const refusal = spec9AppendRefusal(currentRun, data, fence);
+    if (refusal) throw refusal;
+
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId!;
+    const fencePlan = fencePlanFor(runId, fence);
+    const needsLiveRun =
+      isStepOrWaitEvent(data.eventType) && SPEC9_NEEDS_LIVE_RUN.has(data.eventType);
+    const guards: Guard[] = needsLiveRun
+      ? [{ t: 'status_not_in', k: keys.run(runId), v: TERMINAL_RUN }]
+      : [];
+    const ops: Op[] = [];
+    const atIso = at.toISOString();
+
+    switch (data.eventType) {
+      case 'step_created': {
+        const stepKey = keys.step(runId, correlationId);
+        const step: Step = {
+          runId,
+          stepId: correlationId,
+          stepName: data.eventData.stepName,
+          status: 'pending',
+          input: data.eventData.input,
+          attempt: 0,
+          createdAt: at,
+          updatedAt: at,
+          specVersion,
+        };
+        ops.push({ o: 'if', guard: { t: 'absent', k: stepKey }, ops: newStepOps(step) });
+        break;
+      }
+
+      case 'step_started': {
+        const stepKey = keys.step(runId, correlationId);
+        const ed = (data.eventData ?? {}) as Record<string, unknown>;
+        const explicitAttempt = stepStartAttempt(data);
+        const stepName = typeof ed.stepName === 'string' ? ed.stepName : '';
+        const inlineStep: Step = {
+          runId,
+          stepId: correlationId,
+          stepName,
+          status: 'running',
+          input: ed.input,
+          attempt: explicitAttempt ?? 1,
+          startedAt: at,
+          createdAt: at,
+          updatedAt: at,
+          specVersion,
+        };
+        const updateOps: Op[] = [
+          {
+            o: 'hset',
+            k: stepKey,
+            fields: fieldsOf({
+              status: 'running',
+              updatedAt: at,
+              ...(explicitAttempt !== undefined ? { attempt: explicitAttempt } : {}),
+            }),
+          },
+          ...(explicitAttempt === undefined
+            ? [{ o: 'hincrby' as const, k: stepKey, f: 'attempt', by: 1 }]
+            : []),
+          { o: 'hsetnx', k: stepKey, f: 'startedAt', v: atIso },
+          { o: 'hdel', k: stepKey, fields: ['retryAfter'] },
+        ];
+        if (stepName) {
+          updateOps.push(
+            { o: 'hsetnx', k: stepKey, f: 'stepName', v: stepName },
+            {
+              o: 'if',
+              guard: { t: 'field_eq', k: stepKey, f: 'stepName', v: '\x00empty' },
+              ops: [{ o: 'hset', k: stepKey, fields: ['stepName', stepName] }],
+            }
+          );
+        }
+        if (ed.input !== undefined) {
+          const encodedInput = serializeForRedis({ input: ed.input }).input;
+          updateOps.push({ o: 'hsetnx', k: stepKey, f: 'input', v: encodedInput });
+        }
+        ops.push(
+          { o: 'if', guard: { t: 'status_not_in', k: stepKey, v: TERMINAL_STEP }, ops: updateOps },
+          { o: 'if', guard: { t: 'absent', k: stepKey }, ops: newStepOps(inlineStep) }
+        );
+        break;
+      }
+
+      case 'step_retrying': {
+        const stepKey = keys.step(runId, correlationId);
+        const updateOps: Op[] = [
+          {
+            o: 'hset',
+            k: stepKey,
+            fields: fieldsOf({
+              status: 'pending',
+              error: data.eventData.error,
+              retryAfter: data.eventData.retryAfter,
+              updatedAt: at,
+            }),
+          },
+        ];
+        if (!data.eventData.retryAfter) {
+          updateOps.push({ o: 'hdel', k: stepKey, fields: ['retryAfter'] });
+        }
+        ops.push({
+          o: 'if',
+          guard: { t: 'status_not_in', k: stepKey, v: TERMINAL_STEP },
+          ops: updateOps,
+        });
+        break;
+      }
+
+      case 'step_completed': {
+        const stepKey = keys.step(runId, correlationId);
+        ops.push({
+          o: 'if',
+          guard: { t: 'status_not_in', k: stepKey, v: TERMINAL_STEP },
+          ops: [
+            {
+              o: 'hset',
+              k: stepKey,
+              fields: fieldsOf({
+                status: 'completed',
+                output: data.eventData.result,
+                completedAt: at,
+                updatedAt: at,
+              }),
+            },
+          ],
+        });
+        break;
+      }
+
+      case 'step_failed': {
+        const stepKey = keys.step(runId, correlationId);
+        ops.push({
+          o: 'if',
+          guard: { t: 'status_not_in', k: stepKey, v: TERMINAL_STEP },
+          ops: [
+            {
+              o: 'hset',
+              k: stepKey,
+              fields: fieldsOf({
+                status: 'failed',
+                error: data.eventData.error,
+                completedAt: at,
+                updatedAt: at,
+              }),
+            },
+          ],
+        });
+        break;
+      }
+
+      case 'wait_created': {
+        const waitKey = keys.wait(runId, correlationId);
+        const wait: Wait = {
+          waitId: correlationId,
+          runId,
+          status: 'waiting',
+          resumeAt: data.eventData.resumeAt,
+          createdAt: at,
+          updatedAt: at,
+          specVersion,
+        };
+        ops.push({
+          o: 'if',
+          guard: { t: 'absent', k: waitKey },
+          ops: [
+            { o: 'hset', k: waitKey, fields: fieldsOf(wait) },
+            { o: 'sadd', k: keys.waitsIdxRun(runId), m: correlationId },
+          ],
+        });
+        break;
+      }
+
+      case 'wait_completed': {
+        const waitKey = keys.wait(runId, correlationId);
+        ops.push({
+          o: 'if',
+          guard: { t: 'exists', k: waitKey },
+          ops: [
+            {
+              o: 'hset',
+              k: waitKey,
+              fields: fieldsOf({ status: 'completed', completedAt: at, updatedAt: at }),
+            },
+          ],
+        });
+        break;
+      }
+    }
+
+    const body: Record<string, unknown> = {
+      eventType: data.eventType,
+      correlationId,
+      eventData: 'eventData' in data ? data.eventData : undefined,
+      specVersion,
+      createdAt: at,
+    };
+
+    const result = await commit(redis, {
+      guards,
+      ops,
+      event: eventAppend(runId, body, correlationId),
+      fence: fencePlan,
+    });
+    if (!result.ok) {
+      if ('superseded' in result) {
+        throw supersededError(runId, fencePlan!.expected, result.superseded);
+      }
+      const latest = await readRun(runId);
+      if (!latest) throw new WorkflowRunNotFoundError(runId);
+      throw new RunExpiredError(
+        `Cannot append ${data.eventType} to run "${runId}" in terminal state "${latest.status}"`,
+        runId,
+        latest.status as 'completed' | 'failed' | 'cancelled'
+      );
+    }
+
+    // An outcome may settle after its run ended. The purge re-reads the run
+    // after this commit, so a run that ended after `currentRun` was read is
+    // caught too.
+    if (
+      !needsLiveRun &&
+      (isTerminalWorkflowRunStatus(currentRun.status) ||
+        purgesUserDataOnFinish(currentRun.attributes))
+    ) {
+      await purgeRunIfRequested(runId);
+    }
+
+    const event = { ...body, runId, eventId: result.eventId! } as Event;
+    const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+    return {
+      event: filterEvent(event, resolveData),
+      allocated: result.eventIds.length,
+      ...(skipped ?? {}),
+    } as EventResult;
+  }
+
+  /**
+   * A spec 10 rate write. The slot is decided from the key's `tat`, and the
+   * script that commits the event stores the new `tat` only if the key still
+   * holds the one read; when another reservation moved it first, this one
+   * reads it again and decides again.
+   */
+  async function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId;
+    const callEventIds = correlationId
+      ? await redis.zrange(keys.eventsCorrelation(runId, correlationId), 0, -1)
+      : [];
+    const plan = planRateWrite(
+      currentRun,
+      data,
+      fence,
+      await readEvents(runId, callEventIds),
+      Date.now()
+    );
+    const rateKey = plan.kind === 'reserve' ? keys.rateLimit(plan.call.key) : undefined;
+    const fencePlan = fencePlanFor(runId, fence)!;
+
+    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+      const tat = rateKey ? await redis.hget(rateKey, 'tat') : null;
+      const { event: rate, reserved } = decideRateWrite(
+        plan,
+        tat === null ? undefined : Number(tat),
+        Date.now(),
+        at
+      );
+      const guards: Guard[] = [{ t: 'status_not_in', k: keys.run(runId), v: TERMINAL_RUN }];
+      const ops: Op[] = [];
+      if (rateKey && reserved) {
+        guards.push({ t: 'field_eq', k: rateKey, f: 'tat', v: tat });
+        ops.push({ o: 'hset', k: rateKey, fields: ['tat', String(reserved.tatUs)] });
+      }
+      const body: Record<string, unknown> = { ...rate, correlationId, specVersion, createdAt: at };
+      const result = await commit(redis, {
+        guards,
+        ops,
+        event: eventAppend(runId, body, correlationId),
+        fence: fencePlan,
+      });
+      if (result.ok) {
+        const event = { ...body, runId, eventId: result.eventId! } as Event;
+        const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+        return {
+          event: filterEvent(event, resolveData),
+          allocated: result.eventIds.length,
+          ...(skipped ?? {}),
+        } as EventResult;
+      }
+      if ('superseded' in result) {
+        throw supersededError(runId, fencePlan.expected, result.superseded);
+      }
+      // The run ended: decide again from the run, which refuses the write.
+      if (result.failedGuard === 1) throw new Retry();
+    }
+    throw new WorkflowWorldError(
+      `Could not reserve a rate limit slot for run "${runId}" after ${MAX_COMMIT_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
   }
 
   /**
@@ -503,7 +880,8 @@ export async function createStorage(options: {
   async function attemptCreate(
     runId: string,
     data: AnyEventRequest,
-    params: CreateEventParams | undefined
+    params: CreateEventParams | undefined,
+    fence: Fence
   ): Promise<EventResult> {
     const resolveData: EventsResolveData = params?.resolveData ?? 'all';
     const entityRD = entityResolveData(resolveData);
@@ -514,32 +892,102 @@ export async function createStorage(options: {
     let currentRun = await readRun(runId);
 
     // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
+    // carries what it takes to create the run here. Create and start in one
+    // fenced commit so a 412 cannot leave run_created behind.
     if (data.eventType === 'run_started' && !currentRun && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
-        try {
-          await createRunEvent(
-            runId,
-            {
-              eventType: 'run_created',
-              specVersion,
-              eventData: {
-                deploymentId: startData.deploymentId,
-                workflowName: startData.workflowName,
-                input: startData.input,
-                executionContext: startData.executionContext,
-                attributes: startData.attributes,
-                allowReservedAttributes: startData.allowReservedAttributes,
-                encryptionPublicKey: startData.encryptionPublicKey,
-              },
-            },
-            resolveData
-          );
-        } catch (error) {
-          if (!EntityConflictError.is(error)) throw error;
+        const refusal = resilientStartRefusal(runId, specVersion, fence);
+        if (refusal) throw refusal;
+        const validationError = validateUlidTimestamp(runId, 'wrun_');
+        if (validationError) {
+          throw new WorkflowWorldError(validationError, { status: 400 });
         }
-        currentRun = await readRun(runId);
+        validateAttributeChanges(
+          Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+          { allowReservedAttributes: startData.allowReservedAttributes === true }
+        );
+        if (requiresNewerWorld(specVersion)) {
+          throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+        }
+        const model = runModel(specVersion);
+        const fence9 = fenceFor(model, fence);
+        const at = eventTime(fence9, params, now);
+        const fenced = isFencedRunModel(model);
+        const createdEventData = {
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes,
+          allowReservedAttributes: startData.allowReservedAttributes,
+          encryptionPublicKey: startData.encryptionPublicKey,
+        };
+        const run = {
+          runId,
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          status: 'running',
+          specVersion,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes ?? {},
+          createdAt: now,
+          updatedAt: at,
+          startedAt: at,
+        } as WorkflowRun;
+        const createdBody = {
+          eventType: 'run_created',
+          eventData: createdEventData,
+          specVersion,
+          createdAt: at,
+        };
+        const startedBody = {
+          eventType: 'run_started',
+          specVersion,
+          createdAt: at,
+        };
+        const fencePlan = fencePlanFor(runId, fence9);
+        const ops: Op[] = [...newRunOps(run)];
+        // Out of band, the script does not touch the count. Seed it the way
+        // run_created does. In band, the script sets a missing count to the
+        // creation value and then advances it for run_started only.
+        if (fenced && !fencePlan) {
+          ops.push({
+            o: 'set',
+            k: keys.eventsInBand(runId),
+            v: String(IN_BAND_SEQ_AT_RUN_CREATION),
+          });
+        }
+        const result = await commit(redis, {
+          guards: [
+            { t: 'absent', k: keys.run(runId) },
+            { t: 'absent', k: keys.eventsSeq(runId) },
+          ],
+          ops,
+          events: [
+            { ...eventAppend(runId, createdBody), band: false },
+            eventAppend(runId, startedBody),
+          ],
+          fence: fencePlan,
+        });
+        if (!result.ok) {
+          if ('superseded' in result) {
+            throw supersededError(runId, fencePlan!.expected, result.superseded);
+          }
+          // The run appeared between the read and this script. Decide again.
+          throw new Retry();
+        }
+        const event = { ...startedBody, runId, eventId: result.eventId! } as Event;
+        const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
+        // Creation is synthesized for the missing run; allocated counts only
+        // the run_started this request appended (matches starter).
+        return {
+          event: filterEvent(event, resolveData),
+          run: filterRun(run, entityRD),
+          allocated: 1,
+          ...(skipped ?? {}),
+        } as EventResult;
       }
     }
 
@@ -549,14 +997,16 @@ export async function createStorage(options: {
     if (requiresNewerWorld(currentRun.specVersion)) {
       throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
     }
-    if (isLegacySpecVersion(currentRun.specVersion)) {
+
+    const model = runModel(currentRun.specVersion);
+    if (model === 'legacy') {
       return handleLegacyEvent(currentRun, data, resolveData);
     }
-    if ((currentRun.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
+    if (model === 'pre-slot') {
       // Written before positional event IDs: its log cannot be extended.
       if (data.eventType === 'run_cancelled') {
         if (currentRun.status === 'cancelled') {
-          return { run: filterRun(currentRun, entityResolveData(resolveData)) };
+          return { run: filterRun(currentRun, entityResolveData(resolveData)), allocated: 0 };
         }
         if (isTerminalWorkflowRunStatus(currentRun.status)) {
           throw new EntityConflictError(
@@ -567,6 +1017,27 @@ export async function createStorage(options: {
       }
       throw new EntityConflictError(
         `Run "${runId}" predates positional event IDs; finish or cancel it on the World version that created it`
+      );
+    }
+
+    const fence9 = fenceFor(model, fence);
+    const at = eventTime(fence9, params, now);
+    const atIso = at.toISOString();
+    const fencePlan = fencePlanFor(runId, fence9);
+
+    if (isRateEventType(data.eventType)) {
+      return appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount);
+    }
+
+    if (model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)) {
+      return appendStepOrWait9(
+        currentRun,
+        data,
+        fence9,
+        at,
+        specVersion,
+        resolveData,
+        params?.eventCount
       );
     }
 
@@ -581,15 +1052,21 @@ export async function createStorage(options: {
       correlationId: data.correlationId,
       eventData: 'eventData' in data ? data.eventData : undefined,
       specVersion,
-      createdAt: now,
+      createdAt: at,
     };
 
     const finish = async (
       event: Event,
+      allocated: number,
       entities: Omit<EventResult, 'event'> = {}
     ): Promise<EventResult> => {
       const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
-      return { ...entities, event: filterEvent(event, resolveData), ...(skipped ?? {}) } as EventResult;
+      return {
+        ...entities,
+        event: filterEvent(event, resolveData),
+        allocated,
+        ...(skipped ?? {}),
+      } as EventResult;
     };
 
     // =========================================================================
@@ -597,17 +1074,18 @@ export async function createStorage(options: {
     // =========================================================================
     if (runIsTerminal) {
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [{ t: 'status_in', k: runKey, v: ['cancelled'] }],
             ops: [],
             event: eventAppend(runId, body),
+            fence: fencePlan,
           },
           body
         );
         const purged = await purgeRunIfRequested(runId);
-        return finish(event!, { run: filterRun(purged ?? currentRun, entityRD) });
+        return finish(event!, allocated, { run: filterRun(purged ?? currentRun, entityRD) });
       }
       if (data.eventType === 'run_started') {
         throw new RunExpiredError(
@@ -646,16 +1124,23 @@ export async function createStorage(options: {
       // =======================================================================
       case 'run_started': {
         if (currentRun.status === 'running') {
-          return { run: filterRun(currentRun, entityRD) } as EventResult;
+          if (fencePlan) {
+            await commitOrRetry(runId, {
+              guards: [{ t: 'status_in', k: runKey, v: ['running'] }],
+              ops: [],
+              fence: fencePlan,
+            });
+          }
+          return { run: filterRun(currentRun, entityRD), allocated: 0 } as EventResult;
         }
         const run = {
           ...currentRun,
           status: 'running',
-          startedAt: currentRun.startedAt ?? now,
-          updatedAt: now,
+          startedAt: currentRun.startedAt ?? at,
+          updatedAt: at,
         } as WorkflowRun;
         const startedBody = { ...body, eventData: undefined };
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [{ t: 'status_in', k: runKey, v: ['pending'] }],
@@ -663,15 +1148,16 @@ export async function createStorage(options: {
               {
                 o: 'hset',
                 k: runKey,
-                fields: fieldsOf({ status: run.status, startedAt: run.startedAt, updatedAt: now }),
+                fields: fieldsOf({ status: run.status, startedAt: run.startedAt, updatedAt: at }),
               },
               ...runStatusOps(currentRun, 'running'),
             ],
             event: eventAppend(runId, startedBody),
+            fence: fencePlan,
           },
           startedBody
         );
-        return finish(event!, { run: filterRun(run, entityRD) });
+        return finish(event!, allocated, { run: filterRun(run, entityRD) });
       }
 
       case 'run_completed':
@@ -683,13 +1169,13 @@ export async function createStorage(options: {
             : data.eventType === 'run_failed'
               ? 'failed'
               : 'cancelled';
-        const changes: Record<string, unknown> = { status, completedAt: now, updatedAt: now };
+        const changes: Record<string, unknown> = { status, completedAt: at, updatedAt: at };
         if (data.eventType === 'run_completed') changes.output = data.eventData.output;
         if (data.eventType === 'run_failed') {
           changes.error = data.eventData.error;
           changes.errorCode = data.eventData.errorCode;
         }
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [{ t: 'status_in', k: runKey, v: [currentRun.status] }],
@@ -706,12 +1192,13 @@ export async function createStorage(options: {
               { o: 'drop_set', idx: keys.waitsIdxRun(runId), prefix: keys.waitPrefix(runId) },
             ],
             event: eventAppend(runId, body),
+            fence: fencePlan,
           },
           body
         );
         const run = { ...currentRun, ...changes } as WorkflowRun;
         const purged = await purgeRunIfRequested(runId);
-        return finish(event!, { run: filterRun(purged ?? run, entityRD) });
+        return finish(event!, allocated, { run: filterRun(purged ?? run, entityRD) });
       }
 
       case 'attr_set': {
@@ -745,19 +1232,20 @@ export async function createStorage(options: {
             `Run attribute count would exceed limit ${ATTRIBUTE_MAX_PER_RUN}`
           );
         }
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             // Compare-and-set on the stored attributes, so two writers cannot
             // both apply their changes to the same starting set.
             guards: [runAlive, { t: 'field_eq', k: runKey, f: 'attributes', v: previous }],
-            ops: [{ o: 'hset', k: runKey, fields: fieldsOf({ attributes, updatedAt: now }) }],
+            ops: [{ o: 'hset', k: runKey, fields: fieldsOf({ attributes, updatedAt: at }) }],
             event: eventAppend(runId, body, data.correlationId),
+            fence: fencePlan,
           },
           body
         );
-        const run = { ...currentRun, attributes, updatedAt: now } as WorkflowRun;
-        return finish(event!, { run: filterRun(run, entityRD) });
+        const run = { ...currentRun, attributes, updatedAt: at } as WorkflowRun;
+        return finish(event!, allocated, { run: filterRun(run, entityRD) });
       }
 
       // =======================================================================
@@ -772,23 +1260,24 @@ export async function createStorage(options: {
           status: 'pending',
           input: data.eventData.input,
           attempt: 0,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: at,
+          updatedAt: at,
           specVersion,
         };
         if (await redis.exists(keys.step(runId, stepId))) {
           throw new EntityConflictError(`Step "${stepId}" already exists`);
         }
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [runAlive, { t: 'absent', k: keys.step(runId, stepId) }],
             ops: newStepOps(step),
             event: eventAppend(runId, body, stepId),
+            fence: fencePlan,
           },
           body
         );
-        return finish(event!, { step: filterStep(step, entityRD) });
+        return finish(event!, allocated, { step: filterStep(step, entityRD) });
       }
 
       case 'step_started': {
@@ -846,8 +1335,8 @@ export async function createStorage(options: {
             status: 'pending',
             input: lazyInput,
             attempt: 0,
-            createdAt: now,
-            updatedAt: now,
+            createdAt: at,
+            updatedAt: at,
             specVersion,
           };
           guards.push({ t: 'absent', k: stepKey });
@@ -866,14 +1355,17 @@ export async function createStorage(options: {
           );
         }
         ops.push(
-          { o: 'hset', k: stepKey, fields: fieldsOf({ status: 'running', updatedAt: now }) },
+          { o: 'hset', k: stepKey, fields: fieldsOf({ status: 'running', updatedAt: at }) },
           { o: 'hincrby', k: stepKey, f: 'attempt', by: 1 },
-          { o: 'hsetnx', k: stepKey, f: 'startedAt', v: nowIso },
+          { o: 'hsetnx', k: stepKey, f: 'startedAt', v: atIso },
           { o: 'hdel', k: stepKey, fields: ['retryAfter'] }
         );
         events.push(eventAppend(runId, startedBody, stepId));
-        const result = await commit(redis, { guards, ops, events });
+        const result = await commit(redis, { guards, ops, events, fence: fencePlan });
         if (!result.ok) {
+          if ('superseded' in result) {
+            throw supersededError(runId, fencePlan!.expected, result.superseded);
+          }
           if (lazyStepStart && result.failedGuard === 2) {
             throw new EntityConflictError(`Step "${stepId}" already created`);
           }
@@ -881,7 +1373,7 @@ export async function createStorage(options: {
         }
         const step = (await readStep(runId, stepId))!;
         const event = { ...startedBody, runId, eventId: result.eventId! } as Event;
-        return finish(event, {
+        return finish(event, result.eventIds.length, {
           step: filterStep(step, entityRD),
           ...(lazyStepStart ? { stepCreated: true as const } : {}),
         });
@@ -899,13 +1391,13 @@ export async function createStorage(options: {
         if (isTerminalStepStatus(existing.status)) {
           throw new EntityConflictError(`Cannot modify step in terminal state "${existing.status}"`);
         }
-        const changes: Record<string, unknown> = { updatedAt: now };
+        const changes: Record<string, unknown> = { updatedAt: at };
         const removed: string[] = [];
         const guards: Guard[] = [{ t: 'status_in', k: stepKey, v: [existing.status] }];
         if (data.eventType === 'step_completed') {
-          Object.assign(changes, { status: 'completed', output: data.eventData.result, completedAt: now });
+          Object.assign(changes, { status: 'completed', output: data.eventData.result, completedAt: at });
         } else if (data.eventType === 'step_failed') {
-          Object.assign(changes, { status: 'failed', error: data.eventData.error, completedAt: now });
+          Object.assign(changes, { status: 'failed', error: data.eventData.error, completedAt: at });
         } else {
           // A step in flight may still record its outcome on an ended run,
           // but a retry schedules more work, which an ended run never runs.
@@ -923,7 +1415,7 @@ export async function createStorage(options: {
           });
           if (!data.eventData.retryAfter) removed.push('retryAfter');
         }
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards,
@@ -932,6 +1424,7 @@ export async function createStorage(options: {
               { o: 'hdel', k: stepKey, fields: removed },
             ],
             event: eventAppend(runId, body, stepId),
+            fence: fencePlan,
           },
           body
         );
@@ -943,10 +1436,12 @@ export async function createStorage(options: {
           (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) &&
           (await purgeRunIfRequested(runId))
         ) {
-          return finish(event!, { step: filterStep((await readStep(runId, stepId))!, entityRD) });
+          return finish(event!, allocated, {
+            step: filterStep((await readStep(runId, stepId))!, entityRD),
+          });
         }
         const step = { ...existing, ...changes } as Step;
-        return finish(event!, { step: filterStep(step, entityRD) });
+        return finish(event!, allocated, { step: filterStep(step, entityRD) });
       }
 
       // =======================================================================
@@ -966,16 +1461,17 @@ export async function createStorage(options: {
             eventType: 'hook_conflict',
             eventData: { token, conflictingRunId: ownerHook?.runId },
           };
-          const event = await commitOrRetry(
+          const { event, allocated } = await commitOrRetry(
             runId,
             {
               guards: [],
               ops: [],
               event: eventAppend(runId, conflictBody, hookId),
+              fence: fencePlan,
             },
             conflictBody
           );
-          return finish(event!);
+          return finish(event!, allocated);
         }
         const hook: Hook = {
           runId,
@@ -985,12 +1481,12 @@ export async function createStorage(options: {
           ownerId: 'redis-owner',
           projectId: 'redis-project',
           environment: 'development',
-          createdAt: now,
+          createdAt: at,
           specVersion,
           isWebhook: data.eventData.isWebhook,
           isSystem: data.eventData.isSystem,
         };
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [
@@ -1004,10 +1500,11 @@ export async function createStorage(options: {
               { o: 'sadd', k: keys.hooksIdxRun(runId), m: hookId },
             ],
             event: eventAppend(runId, body, hookId),
+            fence: fencePlan,
           },
           body
         );
-        return finish(event!, { hook: filterHook(hook, entityRD) });
+        return finish(event!, allocated, { hook: filterHook(hook, entityRD) });
       }
 
       case 'hook_received': {
@@ -1017,15 +1514,21 @@ export async function createStorage(options: {
           guards: [{ t: 'exists', k: keys.hook(data.correlationId) }],
           ops: [],
           event: eventAppend(runId, body, data.correlationId),
+          fence: fencePlan,
         });
-        if (!result.ok) throw new HookNotFoundError(data.correlationId);
-        return finish({ ...body, runId, eventId: result.eventId! } as Event);
+        if (!result.ok) {
+          if ('superseded' in result) {
+            throw supersededError(runId, fencePlan!.expected, result.superseded);
+          }
+          throw new HookNotFoundError(data.correlationId);
+        }
+        return finish({ ...body, runId, eventId: result.eventId! } as Event, result.eventIds.length);
       }
 
       case 'hook_disposed': {
         const hook = await readHook(data.correlationId);
         if (!hook || hook.runId !== runId) throw new HookNotFoundError(data.correlationId);
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [{ t: 'exists', k: keys.hook(hook.hookId) }],
@@ -1035,10 +1538,11 @@ export async function createStorage(options: {
               { o: 'srem', k: keys.hooksIdxRun(runId), m: hook.hookId },
             ],
             event: eventAppend(runId, body, data.correlationId),
+            fence: fencePlan,
           },
           body
         );
-        return finish(event!);
+        return finish(event!, allocated);
       }
 
       // =======================================================================
@@ -1051,14 +1555,14 @@ export async function createStorage(options: {
           runId,
           status: 'waiting',
           resumeAt: data.eventData.resumeAt,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: at,
+          updatedAt: at,
           specVersion,
         };
         if (await redis.exists(keys.wait(runId, waitId))) {
           throw new EntityConflictError(`Wait "${waitId}" already exists`);
         }
-        const event = await commitOrRetry(
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [runAlive, { t: 'absent', k: keys.wait(runId, waitId) }],
@@ -1067,10 +1571,11 @@ export async function createStorage(options: {
               { o: 'sadd', k: keys.waitsIdxRun(runId), m: waitId },
             ],
             event: eventAppend(runId, body, waitId),
+            fence: fencePlan,
           },
           body
         );
-        return finish(event!, { wait });
+        return finish(event!, allocated, { wait });
       }
 
       case 'wait_completed': {
@@ -1082,17 +1587,18 @@ export async function createStorage(options: {
         if (existing.status === 'completed') {
           throw new EntityConflictError(`Wait "${waitId}" already completed`);
         }
-        const changes = { status: 'completed', completedAt: now, updatedAt: now };
-        const event = await commitOrRetry(
+        const changes = { status: 'completed', completedAt: at, updatedAt: at };
+        const { event, allocated } = await commitOrRetry(
           runId,
           {
             guards: [{ t: 'status_in', k: keys.wait(runId, waitId), v: ['waiting'] }],
             ops: [{ o: 'hset', k: keys.wait(runId, waitId), fields: fieldsOf(changes) }],
             event: eventAppend(runId, body, waitId),
+            fence: fencePlan,
           },
           body
         );
-        return finish(event!, { wait: { ...existing, ...changes } as Wait });
+        return finish(event!, allocated, { wait: { ...existing, ...changes } as Wait });
       }
 
       default:
@@ -1108,6 +1614,7 @@ export async function createStorage(options: {
     data: AnyEventRequest,
     params?: CreateEventParams
   ): Promise<EventResult> {
+    const fence = parseFence(data, params);
     if (data.eventType === 'run_created') {
       return createRunEvent(runId, data, params?.resolveData ?? 'all');
     }
@@ -1124,16 +1631,23 @@ export async function createStorage(options: {
     ) {
       throw new WorkflowWorldError(`${data.eventType} requires a correlationId`, { status: 400 });
     }
-    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
-      try {
-        return await attemptCreate(runId, data, params);
-      } catch (error) {
-        if (!(error instanceof Retry)) throw error;
+    return refuseStaleFirst(
+      runId,
+      fence,
+      () => readSnapshot(runId),
+      async () => {
+        for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+          try {
+            return await attemptCreate(runId, data, params, fence);
+          } catch (error) {
+            if (!(error instanceof Retry)) throw error;
+          }
+        }
+        throw new WorkflowWorldError(
+          `Could not commit ${data.eventType} for run "${runId}" after ${MAX_COMMIT_ATTEMPTS} attempts`,
+          { status: 503 }
+        );
       }
-    }
-    throw new WorkflowWorldError(
-      `Could not commit ${data.eventType} for run "${runId}" after ${MAX_COMMIT_ATTEMPTS} attempts`,
-      { status: 503 }
     );
   }
 
@@ -1301,10 +1815,17 @@ export async function createStorage(options: {
       },
 
       async list(params) {
-        if ((await redis.exists(keys.eventsSeq(params.runId))) === 0) {
+        const [seq, ib] = await redis.mget(
+          keys.eventsSeq(params.runId),
+          keys.eventsInBand(params.runId)
+        );
+        if (seq === null) {
           return listLegacyEvents(params.runId, params.resolveData);
         }
-        return listEventPage(params.runId, keys.eventsIdx(params.runId), params, 10000);
+        const snapshot: EventLogSnapshot | undefined =
+          ib === null ? undefined : { seq: Number(seq), seqInBand: Number(ib) };
+        const page = await listEventPage(params.runId, keys.eventsIdx(params.runId), params, 10000);
+        return snapshot ? { ...page, snapshot } : page;
       },
 
       async listByCorrelationId(params) {

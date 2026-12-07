@@ -31,6 +31,7 @@ import {
   createRun,
   createStep,
   retryStep,
+  ulidNow,
 } from './storage-compat.js';
 
 export interface EventSourcingTestOptions {
@@ -77,23 +78,6 @@ async function expectErrorType(
   if (messagePattern) {
     expect((thrown as { message?: string }).message ?? String(thrown)).toMatch(messagePattern);
   }
-}
-
-const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-
-/** A ULID for the current instant, which is what the runtime mints for run IDs. */
-function ulidNow(): string {
-  let time = Date.now();
-  let timePart = '';
-  for (let i = 0; i < 10; i++) {
-    timePart = CROCKFORD[time % 32] + timePart;
-    time = Math.floor(time / 32);
-  }
-  let randomPart = '';
-  for (let i = 0; i < 16; i++) {
-    randomPart += CROCKFORD[Math.floor(Math.random() * 32)];
-  }
-  return timePart + randomPart;
 }
 
 async function createRunWithSpecVersion(
@@ -425,43 +409,56 @@ export function eventSourcingTests(options: EventSourcingTestOptions) {
         expect((redacted as { error?: unknown }).error).toBeUndefined();
       });
 
-      test('redacts hook metadata and eventData', async () => {
+      test('redacts hook metadata, and strips only payloads from eventData', async () => {
         const run = await createRun(storage, {
           deploymentId: 'test-deployment',
           workflowName: 'resolve-data-hook-event',
           input: [],
         });
         const token = `resolve-token-${Date.now()}`;
+        const hookId = `whook_resolve-${Date.now()}`;
+        const stepId = `wstep_resolve-event-${Date.now()}`;
         const waitCorrelationId = `wait-${Date.now()}`;
+        const resumeAt = new Date(Date.now() + 1_000);
 
         await createHook(storage, run.runId, {
-          hookId: `whook_resolve-${Date.now()}`,
+          hookId,
           token,
           metadata: { apiKey: 'secret' },
         });
-
+        await createStep(storage, run.runId, {
+          stepId,
+          stepName: 'resolveEventStep',
+          input: [{ input: 'secret' }],
+        });
         await storage.events.create(run.runId, {
           eventType: 'wait_created',
           specVersion: SPEC_VERSION_CURRENT,
           correlationId: waitCorrelationId,
-          eventData: {
-            resumeAt: new Date(Date.now() + 1_000),
-          },
+          eventData: { resumeAt },
         });
 
         const redactedHook = await storage.hooks.getByToken(token, { resolveData: 'none' });
         expect((redactedHook as { metadata?: unknown }).metadata).toBeUndefined();
 
+        // The runtime rebuilds steps from a 'none' listing, so the metadata
+        // around a payload (a step's name, a hook's token) must survive it.
         const redactedEvents = await storage.events.list({
           runId: run.runId,
           resolveData: 'none',
         });
-        const waitEvent = redactedEvents.data.find(
-          (event) => event.correlationId === waitCorrelationId
-        ) as { eventData?: unknown } | undefined;
+        const eventDataOf = (correlationId: string, eventType: string) =>
+          (
+            redactedEvents.data.find(
+              (event) => event.correlationId === correlationId && event.eventType === eventType
+            ) as { eventData?: Record<string, unknown> } | undefined
+          )?.eventData;
 
-        expect(waitEvent).toBeDefined();
-        expect(waitEvent?.eventData).toBeUndefined();
+        expect(eventDataOf(hookId, 'hook_created')).toEqual({ token });
+        expect(eventDataOf(stepId, 'step_created')).toEqual({ stepName: 'resolveEventStep' });
+        expect(new Date(eventDataOf(waitCorrelationId, 'wait_created')?.resumeAt as Date)).toEqual(
+          resumeAt
+        );
       });
     });
 

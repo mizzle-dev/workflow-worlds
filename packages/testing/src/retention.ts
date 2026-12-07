@@ -8,14 +8,20 @@
  * error codes and the event log's shape. The run's `expiredAt` moves to the
  * moment of the purge, and each purged payload reads back as the expired
  * stub `{ expiredAt }` that the CLI and web UI render as `<data expired>`.
+ *
+ * A purge rewrites payloads only. On a spec 9 run the event log's positions
+ * and in-band count stay as they were, so the fence keeps refusing stale
+ * writers and keeps counting current ones after the purge.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from 'vitest';
+import { InBandSupersededError } from '@workflow/errors';
 import {
   getEventDataRefFields,
   RETENTION_ATTRIBUTE,
   RETENTION_ZERO,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   type Event,
   type Storage,
   type Streamer,
@@ -28,6 +34,8 @@ export interface RetentionTestOptions {
    * because a run's purge also deletes its stream chunks.
    */
   createWorld: () => Promise<{ world: Storage & Streamer; cleanup?: () => Promise<void> }>;
+  /** The spec version the suite's runs and events carry. Defaults to `SPEC_VERSION_CURRENT`. */
+  specVersion?: number;
 }
 
 const SECRET = 'retention-secret';
@@ -37,7 +45,8 @@ function stubFor(run: WorkflowRun) {
 }
 
 export function retentionTests(options: RetentionTestOptions) {
-  describe('run retention', () => {
+  const specVersion = options.specVersion ?? SPEC_VERSION_CURRENT;
+  describe(`run retention (spec ${specVersion})`, () => {
     let world: Storage & Streamer;
     let cleanup: (() => Promise<void>) | undefined;
 
@@ -54,7 +63,7 @@ export function retentionTests(options: RetentionTestOptions) {
     async function createRun(attributes?: Record<string, string>): Promise<string> {
       const result = await world.events.create(null, {
         eventType: 'run_created',
-        specVersion: SPEC_VERSION_CURRENT,
+        specVersion,
         eventData: {
           deploymentId: 'test-deployment',
           workflowName: 'retention-workflow',
@@ -63,17 +72,27 @@ export function retentionTests(options: RetentionTestOptions) {
         },
       });
       const runId = result.run!.runId;
-      await world.events.create(runId, { eventType: 'run_started', specVersion: SPEC_VERSION_CURRENT });
+      await world.events.create(runId, { eventType: 'run_started', specVersion });
       return runId;
     }
 
-    async function event(runId: string, eventType: string, correlationId?: string, eventData?: unknown) {
-      return world.events.create(runId, {
-        eventType,
-        specVersion: SPEC_VERSION_CURRENT,
-        ...(correlationId ? { correlationId } : {}),
-        ...(eventData !== undefined ? { eventData } : {}),
-      } as Parameters<Storage['events']['create']>[1]);
+    async function event(
+      runId: string,
+      eventType: string,
+      correlationId?: string,
+      eventData?: unknown,
+      params?: Parameters<Storage['events']['create']>[2]
+    ) {
+      return world.events.create(
+        runId,
+        {
+          eventType,
+          specVersion,
+          ...(correlationId ? { correlationId } : {}),
+          ...(eventData !== undefined ? { eventData } : {}),
+        } as Parameters<Storage['events']['create']>[1],
+        params
+      );
     }
 
     /** A run with a completed step, a resumed hook and a closed stream. */
@@ -249,6 +268,45 @@ export function retentionTests(options: RetentionTestOptions) {
       expect(step.error).toEqual(stubFor(run));
       expect(run.errorCode).toBe('STEP_FAILED');
     });
+
+    test.skipIf(specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR)(
+      'the in-band fence counts on after the purge',
+      async () => {
+        const runId = await createRun({ [RETENTION_ATTRIBUTE]: RETENTION_ZERO });
+        const stepId = `fenced_${runId}`;
+        await event(runId, 'step_created', stepId, { stepName: 'fencedStep', input: [SECRET] });
+        await event(runId, 'step_started', stepId, {});
+        const snapshot = async () => (await world.events.list({ runId })).snapshot;
+        const before = (await snapshot())!;
+
+        const completed = await event(runId, 'run_completed', undefined, { output: [SECRET] }, {
+          inBand: true,
+          expectedSeqInBand: before.seqInBand,
+        });
+        expect(completed.allocated).toBe(1);
+        const purged = await world.runs.get(runId);
+        expect(purged.expiredAt).toBeInstanceOf(Date);
+        expect(await snapshot()).toEqual({ seq: before.seq + 1, seqInBand: before.seqInBand + 1 });
+
+        const stale = await event(runId, 'step_completed', stepId, { result: [SECRET] }, {
+          inBand: true,
+          expectedSeqInBand: before.seqInBand,
+        }).catch((error: unknown) => error);
+        expect(InBandSupersededError.is(stale)).toBe(true);
+        expect(await snapshot()).toEqual({ seq: before.seq + 1, seqInBand: before.seqInBand + 1 });
+
+        const settled = await event(runId, 'step_completed', stepId, { result: [SECRET, 'late'] }, {
+          inBand: true,
+          expectedSeqInBand: before.seqInBand + 1,
+        });
+        expect(settled.allocated).toBe(1);
+        expect(await snapshot()).toEqual({ seq: before.seq + 2, seqInBand: before.seqInBand + 2 });
+        const step = await world.steps.get(runId, stepId);
+        expect(step.status).toBe('completed');
+        expect(step.output).toEqual(stubFor(purged));
+        expectNoSecret(await allEvents(runId));
+      }
+    );
 
     test.each([
       ['no retention attribute', undefined],

@@ -4,6 +4,7 @@
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SPEC_VERSION_SINGLE_ORCHESTRATOR } from '@workflow/world';
 import { retentionTests } from '@workflow-worlds/testing';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -14,3 +15,4 @@ const createWorld = async () => {
 };
 
 retentionTests({ createWorld });
+retentionTests({ createWorld, specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR });

@@ -28,6 +28,7 @@ import type {
   AnyEventRequest,
   CreateEventParams,
   Event,
+  EventLogSnapshot,
   EventResult,
   EventsResolveData,
   Hook,
@@ -48,30 +49,48 @@ import {
   entityResolveData,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
-  isLegacySpecVersion,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
-  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   slotToEventId,
   stripEventDataRefs,
   validateAttributeChanges,
   validateUlidTimestamp,
 } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
+import {
+  eventTime,
+  fenceFor,
+  isFencedRunModel,
+  isStepOrWaitEvent,
+  parseFence,
+  refuseStaleFirst,
+  resilientStartRefusal,
+  runModel,
+  SPEC9_NEEDS_LIVE_RUN,
+  spec9AppendRefusal,
+  stepStartAttempt,
+  supersededError,
+  type Fence,
+} from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 import { generateUlid } from './utils.js';
 
 
 const TERMINAL_RUN_SQL = `('completed', 'failed', 'cancelled')`;
+/** Reservations decided again after another moved the key's `tat` first. */
+const RATE_RESERVE_MAX_ATTEMPTS = 25;
 const TERMINAL_STEP_SQL = `('completed', 'failed', 'cancelled')`;
 
 /** How many times an attribute write retries a lost compare-and-set. */
-const ATTR_SET_MAX_ATTEMPTS = 20;
+const ATTR_SET_MAX_ATTEMPTS = 100;
 
 /** How many times a purge retries after another write to the run lands under it. */
 const PURGE_MAX_ATTEMPTS = 20;
@@ -247,20 +266,26 @@ function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = event as Event & {
-      eventData?: unknown;
-    };
-    return rest as Event;
-  }
   return stripEventDataRefs(event, resolveData);
 }
 
+function isTripwire(error: unknown): boolean {
+  const message = String((error as { message?: unknown })?.message ?? '');
+  return message.includes('in_band_superseded');
+}
+
+function isRateTatMoved(error: unknown): boolean {
+  return String((error as { message?: unknown })?.message ?? '').includes('rate_tat_moved');
+}
+
 function isUniqueViolation(error: unknown): boolean {
+  if (isTripwire(error)) return false;
   const message = String((error as { message?: unknown })?.message ?? '');
   const code = String((error as { code?: unknown })?.code ?? '');
   return (
-    code.includes('CONSTRAINT') ||
+    code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+    (code.includes('CONSTRAINT') && !code.includes('CHECK')) ||
     message.includes('UNIQUE constraint failed') ||
     message.includes('PRIMARY KEY')
   );
@@ -303,9 +328,45 @@ export function createStorage(config: StorageConfig): Storage {
     return result.rows[0];
   }
 
+  async function readSnapshot(runId: string): Promise<EventLogSnapshot | undefined> {
+    const result = await client.execute({
+      sql: `SELECT r.spec_version, e.event_id AS tail_id, e.seq_in_band AS tail_ib
+            FROM workflow_runs r
+            LEFT JOIN workflow_events e
+              ON e.run_id = r.run_id
+             AND e.event_id = (
+               SELECT prev.event_id FROM workflow_events prev
+               WHERE prev.run_id = r.run_id
+               ORDER BY prev.event_id DESC LIMIT 1
+             )
+            WHERE r.run_id = ?`,
+      args: [runId],
+    });
+    const row = result.rows[0];
+    if (!row) return undefined;
+    if (!isFencedRunModel(runModel(toNumber(row.spec_version)))) return undefined;
+    if (row.tail_id === null || row.tail_id === undefined) return undefined;
+    const seq = eventIdToSlot(String(row.tail_id));
+    if (seq === null) return undefined;
+    // Rows written before the count existed hold NULL: the creation's count.
+    return { seq, seqInBand: toNumber(row.tail_ib) ?? IN_BAND_SEQ_AT_RUN_CREATION };
+  }
+
+  function tripwireStatement(runId: string, expected: number): InStatement {
+    return {
+      sql: `INSERT INTO workflow_fence_tripwire (refused)
+            SELECT 1
+            WHERE COALESCE(
+              (SELECT seq_in_band FROM workflow_events WHERE run_id = ? ORDER BY event_id DESC LIMIT 1),
+              ${IN_BAND_SEQ_AT_RUN_CREATION}
+            ) IS NOT ?`,
+      args: [runId, expected],
+    };
+  }
+
   /**
-   * A statement that appends one event. `guarded` makes it insert only when
-   * the statement before it in the same batch changed a row.
+   * A statement that appends one event. `guard` restricts insertion to when
+   * the preceding statement changed a row, a hook exists, or the run is alive.
    *
    * `eventId` is a literal for the run's first event and for runs that
    * predate slot numbering, and the computed next position otherwise.
@@ -318,21 +379,39 @@ export function createStorage(config: StorageConfig): Storage {
     payload: Record<string, unknown>;
     specVersion: number;
     createdAt: string;
-    guard?: 'changed' | { hookExists: string };
+    inBand: boolean;
+    inBandAtCreation?: true;
+    fencedRun?: boolean;
+    guard?: 'changed' | 'runAlive' | { hookExists: string };
   }): InStatement {
     const idSql = opts.eventId === undefined ? slotIdExpr() : '?';
     const idArgs: InValue[] = opts.eventId === undefined ? [opts.runId] : [opts.eventId];
+    let seqInBandSql: string;
+    const seqInBandArgs: InValue[] = [];
+    if (opts.inBandAtCreation) {
+      seqInBandSql = '?';
+      seqInBandArgs.push(IN_BAND_SEQ_AT_RUN_CREATION);
+    } else if (opts.fencedRun === false) {
+      seqInBandSql = 'NULL';
+    } else {
+      // A run whose rows predate the count holds NULL: the creation's count.
+      seqInBandSql = `COALESCE((SELECT prev.seq_in_band FROM workflow_events prev WHERE prev.run_id = ? ORDER BY prev.event_id DESC LIMIT 1), ${IN_BAND_SEQ_AT_RUN_CREATION})${opts.inBand ? ' + 1' : ''}`;
+      seqInBandArgs.push(opts.runId);
+    }
     let where = '';
     const whereArgs: InValue[] = [];
     if (opts.guard === 'changed') {
       where = 'WHERE changes() > 0';
+    } else if (opts.guard === 'runAlive') {
+      where = `WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`;
+      whereArgs.push(opts.runId);
     } else if (opts.guard) {
       where = 'WHERE EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ? AND run_id = ?)';
       whereArgs.push(opts.guard.hookExists, opts.runId);
     }
     return {
-      sql: `INSERT INTO workflow_events (run_id, event_id, type, correlation_id, payload, spec_version, created_at)
-            SELECT ?, ${idSql}, ?, ?, ?, ?, ? ${where}
+      sql: `INSERT INTO workflow_events (run_id, event_id, type, correlation_id, payload, spec_version, seq_in_band, created_at)
+            SELECT ?, ${idSql}, ?, ?, ?, ?, ${seqInBandSql}, ? ${where}
             RETURNING *`,
       args: [
         opts.runId,
@@ -341,14 +420,37 @@ export function createStorage(config: StorageConfig): Storage {
         opts.correlationId ?? null,
         encodeCbor(opts.payload),
         opts.specVersion,
+        ...seqInBandArgs,
         opts.createdAt,
         ...whereArgs,
       ],
     };
   }
 
-  async function writeBatch(statements: InStatement[]): Promise<ResultSet[]> {
-    return client.batch(statements, 'write');
+  async function writeBatch(
+    statements: InStatement[],
+    fence?: { runId: string; fence: Fence }
+  ): Promise<ResultSet[]> {
+    const inBand =
+      fence?.fence.kind === 'in-band'
+        ? { runId: fence.runId, expectedSeqInBand: fence.fence.expectedSeqInBand }
+        : undefined;
+    try {
+      const batch = inBand
+        ? [tripwireStatement(inBand.runId, inBand.expectedSeqInBand), ...statements]
+        : statements;
+      const results = await client.batch(batch, 'write');
+      return inBand ? results.slice(1) : results;
+    } catch (error) {
+      if (inBand && isTripwire(error)) {
+        const current = (await readSnapshot(inBand.runId)) ?? {
+          seq: 0,
+          seqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+        };
+        throw supersededError(inBand.runId, inBand.expectedSeqInBand, current);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -494,6 +596,8 @@ export function createStorage(config: StorageConfig): Storage {
           payload: { eventData: 'eventData' in data ? data.eventData : undefined },
           specVersion,
           createdAt: nowStr,
+          inBand: false,
+          fencedRun: false,
         }),
       ]);
       return { event: filterEvent(rowToEvent(result.rows[0]), resolveData) };
@@ -503,11 +607,306 @@ export function createStorage(config: StorageConfig): Storage {
     );
   }
 
+  async function appendStepOrWait9(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence9: Fence,
+    atStr: string,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const refusal = spec9AppendRefusal(currentRun, data, fence9);
+    if (refusal) throw refusal;
+
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId!;
+    const needsLiveRun =
+      isStepOrWaitEvent(data.eventType) && SPEC9_NEEDS_LIVE_RUN.has(data.eventType);
+    const statements: InStatement[] = [];
+
+    switch (data.eventType) {
+      case 'step_created': {
+        statements.push({
+          sql: `INSERT OR IGNORE INTO workflow_steps (id, run_id, step_id, step_name, status, input, attempt, spec_version, created_at, updated_at)
+                SELECT ?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?
+                WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+          args: [
+            `${runId}-${correlationId}`,
+            runId,
+            correlationId,
+            data.eventData.stepName,
+            encodeCbor(data.eventData.input),
+            specVersion,
+            atStr,
+            atStr,
+            runId,
+          ],
+        });
+        break;
+      }
+
+      case 'step_started': {
+        const ed = (data.eventData ?? {}) as Record<string, unknown>;
+        const stepName = typeof ed.stepName === 'string' ? ed.stepName : '';
+        const explicitAttempt = stepStartAttempt(data) ?? null;
+        statements.push({
+          sql: `INSERT INTO workflow_steps (id, run_id, step_id, step_name, status, input, attempt, started_at, spec_version, created_at, updated_at)
+                SELECT ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?
+                WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}
+                ON CONFLICT(id) DO UPDATE SET
+                  step_name = CASE WHEN workflow_steps.step_name IS NULL OR workflow_steps.step_name = '' THEN excluded.step_name ELSE workflow_steps.step_name END,
+                  input = CASE WHEN workflow_steps.input IS NULL OR length(workflow_steps.input) = 0 THEN excluded.input ELSE workflow_steps.input END,
+                  status = 'running',
+                  attempt = CASE WHEN ? IS NOT NULL THEN ? ELSE workflow_steps.attempt + 1 END,
+                  started_at = COALESCE(workflow_steps.started_at, excluded.started_at),
+                  retry_after = NULL,
+                  updated_at = excluded.updated_at
+                WHERE workflow_steps.status NOT IN ${TERMINAL_STEP_SQL}`,
+          args: [
+            `${runId}-${correlationId}`,
+            runId,
+            correlationId,
+            stepName,
+            encodeCbor(ed.input),
+            explicitAttempt ?? 1,
+            atStr,
+            specVersion,
+            atStr,
+            atStr,
+            runId,
+            explicitAttempt,
+            explicitAttempt,
+          ],
+        });
+        break;
+      }
+
+      case 'step_retrying': {
+        statements.push({
+          sql: `UPDATE workflow_steps
+                SET status = 'pending', error = ?, retry_after = ?, updated_at = ?
+                WHERE id = ?
+                  AND status NOT IN ${TERMINAL_STEP_SQL}
+                  AND (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+          args: [
+            encodeCbor(data.eventData.error),
+            toIso(data.eventData.retryAfter),
+            atStr,
+            `${runId}-${correlationId}`,
+            runId,
+          ],
+        });
+        break;
+      }
+
+      case 'step_completed': {
+        statements.push({
+          sql: `UPDATE workflow_steps
+                SET status = 'completed', output = ?, completed_at = ?, updated_at = ?
+                WHERE id = ? AND status NOT IN ${TERMINAL_STEP_SQL}`,
+          args: [
+            encodeCbor(data.eventData.result),
+            atStr,
+            atStr,
+            `${runId}-${correlationId}`,
+          ],
+        });
+        break;
+      }
+
+      case 'step_failed': {
+        statements.push({
+          sql: `UPDATE workflow_steps
+                SET status = 'failed', error = ?, completed_at = ?, updated_at = ?
+                WHERE id = ? AND status NOT IN ${TERMINAL_STEP_SQL}`,
+          args: [
+            encodeCbor(data.eventData.error),
+            atStr,
+            atStr,
+            `${runId}-${correlationId}`,
+          ],
+        });
+        break;
+      }
+
+      case 'wait_created': {
+        statements.push({
+          sql: `INSERT OR IGNORE INTO workflow_waits (run_id, wait_id, status, resume_at, spec_version, created_at, updated_at)
+                SELECT ?, ?, 'waiting', ?, ?, ?, ?
+                WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+          args: [
+            runId,
+            correlationId,
+            toIso(data.eventData.resumeAt),
+            specVersion,
+            atStr,
+            atStr,
+            runId,
+          ],
+        });
+        break;
+      }
+
+      case 'wait_completed': {
+        statements.push({
+          sql: `UPDATE workflow_waits
+                SET status = 'completed', completed_at = ?, updated_at = ?
+                WHERE run_id = ? AND wait_id = ?`,
+          args: [atStr, atStr, runId, correlationId],
+        });
+        break;
+      }
+    }
+
+    statements.push(
+      appendEventStatement({
+        runId,
+        eventType: data.eventType,
+        correlationId,
+        payload: { eventData: 'eventData' in data ? data.eventData : undefined },
+        specVersion,
+        createdAt: atStr,
+        inBand: fence9.kind === 'in-band',
+        guard: needsLiveRun ? 'runAlive' : undefined,
+      })
+    );
+
+    const batchFence = fence9.kind === 'in-band' ? { runId, fence: fence9 } : undefined;
+    const results = await writeBatch(statements, batchFence);
+    const eventResult = results[results.length - 1];
+    if (eventResult.rows.length === 0) {
+      const latestRun = await getRunRow(runId);
+      const status = (latestRun ? String(latestRun.status) : 'completed') as
+        | 'completed'
+        | 'failed'
+        | 'cancelled';
+      throw new RunExpiredError(
+        `Cannot append ${data.eventType} to run "${runId}" in terminal state "${status}"`,
+        runId,
+        status
+      );
+    }
+
+    // An outcome may settle after its run ended. The purge re-reads the run
+    // after this commit, so a run that ended after `currentRun` was read is
+    // caught too.
+    if (
+      !needsLiveRun &&
+      (isTerminalWorkflowRunStatus(currentRun.status) ||
+        purgesUserDataOnFinish(currentRun.attributes))
+    ) {
+      await purgeRunIfRequested(runId);
+    }
+
+    const event = rowToEvent(eventResult.rows[0]);
+    const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+    return {
+      event: filterEvent(event, resolveData),
+      allocated: 1,
+      ...(skipped ?? {}),
+    } as EventResult;
+  }
+
+  /**
+   * A spec 10 rate write. The slot is decided from the key's `tat_us`, and the
+   * batch that commits the event stores the new one, aborted by the rate
+   * tripwire when the key no longer holds the one read: this write then reads
+   * it again and decides again.
+   */
+  async function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    atStr: string,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId;
+    const callEvents = correlationId
+      ? (
+          await client.execute({
+            sql: 'SELECT * FROM workflow_events WHERE run_id = ? AND correlation_id = ?',
+            args: [runId, correlationId],
+          })
+        ).rows.map(rowToEvent)
+      : [];
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+    const rateKey = plan.kind === 'reserve' ? plan.call.key : undefined;
+
+    for (let attempt = 0; attempt < RATE_RESERVE_MAX_ATTEMPTS; attempt++) {
+      const tatUs = rateKey
+        ? toNumber(
+            (
+              await client.execute({
+                sql: 'SELECT tat_us FROM workflow_rate_limits WHERE key = ?',
+                args: [rateKey],
+              })
+            ).rows[0]?.tat_us
+          )
+        : undefined;
+      const { event: rate, reserved } = decideRateWrite(plan, tatUs, Date.now(), new Date(atStr));
+      const statements: InStatement[] = [];
+      if (reserved) {
+        statements.push({
+          sql: `INSERT INTO workflow_rate_tripwire (moved)
+                SELECT 1 WHERE (SELECT tat_us FROM workflow_rate_limits WHERE key = ?) IS NOT ?`,
+          args: [reserved.key, tatUs ?? null],
+        });
+      }
+      statements.push(
+        appendEventStatement({
+          runId,
+          eventType: rate.eventType,
+          correlationId,
+          payload: { eventData: rate.eventData },
+          specVersion,
+          createdAt: atStr,
+          inBand: true,
+          guard: 'runAlive',
+        })
+      );
+      if (reserved) {
+        statements.push({
+          sql: `INSERT INTO workflow_rate_limits (key, tat_us) SELECT ?, ? WHERE changes() > 0
+                ON CONFLICT (key) DO UPDATE SET tat_us = excluded.tat_us`,
+          args: [reserved.key, reserved.tatUs],
+        });
+      }
+
+      let results: ResultSet[];
+      try {
+        results = await writeBatch(statements, { runId, fence });
+      } catch (error) {
+        if (isRateTatMoved(error)) continue;
+        throw error;
+      }
+      const eventRows = results[reserved ? 1 : 0].rows;
+      if (eventRows.length === 0) {
+        throw new EntityConflictError(`Cannot write ${data.eventType} to run "${runId}": it has ended`);
+      }
+      const event = rowToEvent(eventRows[0]);
+      const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+      return {
+        event: filterEvent(event, resolveData),
+        allocated: 1,
+        ...(skipped ?? {}),
+      } as EventResult;
+    }
+    throw new WorkflowWorldError(
+      `Could not reserve a rate limit slot for run "${runId}" after ${RATE_RESERVE_MAX_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
+  }
+
   async function createEvent(
     runId: string | null,
     data: AnyEventRequest,
     params?: CreateEventParams
   ): Promise<EventResult> {
+    const fence = parseFence(data, params);
     const resolveData: EventsResolveData = params?.resolveData ?? 'all';
     const entityRD = entityResolveData(resolveData);
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
@@ -535,6 +934,7 @@ export function createStorage(config: StorageConfig): Storage {
         dynamicWorkflowCodeRef: _dynamicWorkflowCodeRef,
         ...storedEventData
       } = eventData;
+      const fencedAtCreation = isFencedRunModel(runModel(specVersion));
       let results: ResultSet[];
       try {
         results = await writeBatch([
@@ -562,6 +962,9 @@ export function createStorage(config: StorageConfig): Storage {
             payload: { eventData: storedEventData },
             specVersion,
             createdAt: nowStr,
+            inBand: false,
+            inBandAtCreation: fencedAtCreation ? true : undefined,
+            fencedRun: fencedAtCreation,
           }),
         ]);
       } catch (error) {
@@ -573,6 +976,7 @@ export function createStorage(config: StorageConfig): Storage {
       return {
         event: filterEvent(rowToEvent(results[1].rows[0]), resolveData),
         run: filterRun(rowToRun(results[0].rows[0]), entityRD),
+        allocated: 1,
       };
     }
 
@@ -593,38 +997,35 @@ export function createStorage(config: StorageConfig): Storage {
       });
     }
 
-    let runRow = await getRunRow(runId);
+    return refuseStaleFirst(
+      runId,
+      fence,
+      () => readSnapshot(runId),
+      async () => {
+        let runRow = await getRunRow(runId);
 
-    // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
-    if (data.eventType === 'run_started' && !runRow && data.eventData) {
-      const startData = data.eventData;
-      if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
-        validateAttributeChanges(
-          Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
-          { allowReservedAttributes: startData.allowReservedAttributes === true }
-        );
-        await writeBatch([
-          {
-            sql: `INSERT OR IGNORE INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, spec_version, created_at, updated_at)
-                  VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
-            args: [
-              runId,
-              startData.deploymentId,
-              startData.workflowName,
-              encodeCbor(startData.input),
-              encodeCbor(startData.executionContext),
-              encodeCbor(startData.attributes ?? {}),
-              specVersion,
-              nowStr,
-              nowStr,
-            ],
-          },
-          appendEventStatement({
-            runId,
-            eventId: slotToEventId(FIRST_EVENT_SLOT),
-            eventType: 'run_created',
-            payload: {
+        // Resilient start: a run_started for a run whose run_created never
+        // landed carries what it takes to create the run here. Create and
+        // start in one fenced batch so a 412 cannot leave run_created behind.
+        if (data.eventType === 'run_started' && !runRow && data.eventData) {
+          const startData = data.eventData;
+          if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+            const refusal = resilientStartRefusal(runId, specVersion, fence);
+            if (refusal) throw refusal;
+            validateAttributeChanges(
+              Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+              { allowReservedAttributes: startData.allowReservedAttributes === true }
+            );
+            const model = runModel(specVersion);
+            if (requiresNewerWorld(specVersion)) {
+              throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+            }
+            const fencedAtCreation = isFencedRunModel(model);
+            const fence9 = fenceFor(model, fence);
+            const at = eventTime(fence9, params, now);
+            const atStr = at.toISOString();
+            const batchFence = fence9.kind === 'in-band' ? { runId, fence: fence9 } : undefined;
+            const createdPayload = {
               eventData: {
                 deploymentId: startData.deploymentId,
                 workflowName: startData.workflowName,
@@ -634,48 +1035,211 @@ export function createStorage(config: StorageConfig): Storage {
                 allowReservedAttributes: startData.allowReservedAttributes,
                 encryptionPublicKey: startData.encryptionPublicKey,
               },
-            },
-            specVersion,
-            createdAt: nowStr,
-            guard: 'changed',
-          }),
-        ]);
-        runRow = await getRunRow(runId);
-      }
-    }
-
-    if (!runRow) {
-      throw new WorkflowRunNotFoundError(runId);
-    }
-
-    const currentRun = rowToRun(runRow);
-    if (requiresNewerWorld(currentRun.specVersion)) {
-      throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
-    }
-    if (isLegacySpecVersion(currentRun.specVersion)) {
-      return handleLegacyEvent(runId, data, resolveData);
-    }
-    if ((currentRun.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
-      // Written before positional event IDs: its log cannot be extended.
-      if (data.eventType === 'run_cancelled') {
-        if (currentRun.status === 'cancelled') {
-          return { run: filterRun(currentRun, entityResolveData(resolveData)) };
+            };
+            const results = await writeBatch(
+              [
+                {
+                  sql: `INSERT OR IGNORE INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, spec_version, created_at, updated_at)
+                        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+                  args: [
+                    runId,
+                    startData.deploymentId,
+                    startData.workflowName,
+                    encodeCbor(startData.input),
+                    encodeCbor(startData.executionContext),
+                    encodeCbor(startData.attributes ?? {}),
+                    specVersion,
+                    nowStr,
+                    nowStr,
+                  ],
+                },
+                appendEventStatement({
+                  runId,
+                  eventId: slotToEventId(FIRST_EVENT_SLOT),
+                  eventType: 'run_created',
+                  payload: createdPayload,
+                  specVersion,
+                  createdAt: atStr,
+                  inBand: false,
+                  inBandAtCreation: fencedAtCreation ? true : undefined,
+                  fencedRun: fencedAtCreation,
+                  guard: 'changed',
+                }),
+                {
+                  sql: `UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
+                        WHERE run_id = ? AND status = 'pending'`,
+                  args: [atStr, atStr, runId],
+                },
+                appendEventStatement({
+                  runId,
+                  eventType: 'run_started',
+                  payload: { eventData: undefined },
+                  specVersion,
+                  createdAt: atStr,
+                  inBand: fence9.kind === 'in-band',
+                  fencedRun: fencedAtCreation,
+                  guard: 'changed',
+                }),
+              ],
+              batchFence
+            );
+            const run = rowToRun((await getRunRow(runId))!);
+            const startedRow = results[3]?.rows[0];
+            if (!startedRow) {
+              // Lost the create/start race: another writer finished first.
+              if (isTerminalWorkflowRunStatus(run.status)) {
+                throw new RunExpiredError(
+                  `Workflow run "${runId}" is already in terminal state "${run.status}"`,
+                  runId,
+                  run.status
+                );
+              }
+              return {
+                run: filterRun(run, entityResolveData(resolveData)),
+                allocated: 0,
+              } as EventResult;
+            }
+            const event = rowToEvent(startedRow);
+            const skipped = await reportSkipped(
+              runId,
+              event.eventId,
+              params?.eventCount,
+              resolveData
+            );
+            // Creation is synthesized for the missing run; allocated counts
+            // only the run_started this request appended (matches starter).
+            return {
+              event: filterEvent(event, resolveData),
+              run: filterRun(run, entityResolveData(resolveData)),
+              allocated: 1,
+              ...(skipped ?? {}),
+            } as EventResult;
+          }
         }
-        if (isTerminalWorkflowRunStatus(currentRun.status)) {
+
+        if (!runRow) {
+          throw new WorkflowRunNotFoundError(runId);
+        }
+
+        const currentRun = rowToRun(runRow);
+        if (requiresNewerWorld(currentRun.specVersion)) {
+          throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
+        }
+
+        const model = runModel(currentRun.specVersion);
+        if (model === 'legacy') {
+          return handleLegacyEvent(runId, data, resolveData);
+        }
+        if (model === 'pre-slot') {
+          // Written before positional event IDs: its log cannot be extended.
+          if (data.eventType === 'run_cancelled') {
+            if (currentRun.status === 'cancelled') {
+              return { run: filterRun(currentRun, entityResolveData(resolveData)) };
+            }
+            if (isTerminalWorkflowRunStatus(currentRun.status)) {
+              throw new EntityConflictError(
+                `Cannot transition run from terminal state "${currentRun.status}"`
+              );
+            }
+            return handleLegacyEvent(runId, data, resolveData);
+          }
           throw new EntityConflictError(
-            `Cannot transition run from terminal state "${currentRun.status}"`
+            `Run "${runId}" predates positional event IDs; finish or cancel it on the World version that created it`
           );
         }
-        return handleLegacyEvent(runId, data, resolveData);
-      }
-      throw new EntityConflictError(
-        `Run "${runId}" predates positional event IDs; finish or cancel it on the World version that created it`
-      );
-    }
 
+        const fence9 = fenceFor(model, fence);
+        const at = eventTime(fence9, params, now);
+        const atStr = at.toISOString();
+        const eventSpecVersion =
+          data.specVersion ?? currentRun.specVersion ?? SPEC_VERSION_CURRENT;
+
+        if (isRateEventType(data.eventType)) {
+          return appendRate(
+            currentRun,
+            data,
+            fence9,
+            atStr,
+            eventSpecVersion,
+            resolveData,
+            params?.eventCount
+          );
+        }
+
+        if (model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)) {
+          return appendStepOrWait9(
+            currentRun,
+            data,
+            fence9,
+            atStr,
+            eventSpecVersion,
+            resolveData,
+            params?.eventCount
+          );
+        }
+
+        return applyPerEntityEvent(
+          runRow,
+          currentRun,
+          data,
+          fence9,
+          nowStr,
+          atStr,
+          eventSpecVersion,
+          resolveData,
+          entityRD,
+          params
+        );
+      }
+    );
+  }
+
+  async function applyPerEntityEvent(
+    runRow: Row,
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence9: Fence,
+    nowStr: string,
+    atStr: string,
+    eventSpecVersion: number,
+    resolveData: EventsResolveData,
+    entityRD: ResolveData,
+    params?: CreateEventParams
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const batchFence = fence9.kind === 'in-band' ? { runId, fence: fence9 } : undefined;
     const runIsTerminal = isTerminalWorkflowRunStatus(currentRun.status);
     const lazyStepStart =
       data.eventType === 'step_started' && isChildEntityCreationEvent(data);
+
+    const append = (
+      overrides: Partial<Parameters<typeof appendEventStatement>[0]> = {}
+    ): InStatement =>
+      appendEventStatement({
+        runId,
+        eventType: data.eventType,
+        correlationId: data.correlationId,
+        payload: { eventData: 'eventData' in data ? data.eventData : undefined },
+        specVersion: eventSpecVersion,
+        createdAt: atStr,
+        inBand: fence9.kind === 'in-band',
+        ...overrides,
+      });
+
+    const finish = async (
+      eventRow: Row,
+      entities: Omit<EventResult, 'event'> = {},
+      allocated = 1
+    ): Promise<EventResult> => {
+      const event = rowToEvent(eventRow);
+      const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
+      return {
+        ...entities,
+        event: filterEvent(event, resolveData),
+        allocated,
+        ...(skipped ?? {}),
+      } as EventResult;
+    };
 
     // =========================================================================
     // Terminal run guards
@@ -686,19 +1250,16 @@ export function createStorage(config: StorageConfig): Storage {
         ? await purgeRunIfRequested(runId)
         : undefined;
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
-        const [result] = await writeBatch([
-          appendEventStatement({
-            runId,
-            eventType: 'run_cancelled',
-            payload: { eventData: data.eventData },
-            specVersion,
-            createdAt: nowStr,
-          }),
-        ]);
-        return {
-          event: filterEvent(rowToEvent(result.rows[0]), resolveData),
-          run: filterRun(purged ?? currentRun, entityRD),
-        };
+        const [result] = await writeBatch(
+          [
+            append({
+              eventType: 'run_cancelled',
+              payload: { eventData: data.eventData },
+            }),
+          ],
+          batchFence
+        );
+        return finish(result.rows[0], { run: filterRun(purged ?? currentRun, entityRD) }, 1);
       }
       if (data.eventType === 'run_started') {
         throw new RunExpiredError(
@@ -728,32 +1289,6 @@ export function createStorage(config: StorageConfig): Storage {
         );
       }
     }
-
-    const append = (
-      overrides: Partial<Parameters<typeof appendEventStatement>[0]> = {}
-    ): InStatement =>
-      appendEventStatement({
-        runId,
-        eventType: data.eventType,
-        correlationId: data.correlationId,
-        payload: { eventData: 'eventData' in data ? data.eventData : undefined },
-        specVersion,
-        createdAt: nowStr,
-        ...overrides,
-      });
-
-    const finish = async (
-      eventRow: Row,
-      entities: Omit<EventResult, 'event'> = {}
-    ): Promise<EventResult> => {
-      const event = rowToEvent(eventRow);
-      const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
-      return {
-        ...entities,
-        event: filterEvent(event, resolveData),
-        ...(skipped ?? {}),
-      } as EventResult;
-    };
 
     const stepNotUpdated = async (stepId: string): Promise<never> => {
       const existing = await getStepRow(runId, stepId);
@@ -788,16 +1323,22 @@ export function createStorage(config: StorageConfig): Storage {
       // =======================================================================
       case 'run_started': {
         if (currentRun.status === 'running') {
-          return { run: filterRun(currentRun, entityRD) } as EventResult;
+          if (batchFence) {
+            await writeBatch([], batchFence);
+          }
+          return { run: filterRun(currentRun, entityRD), allocated: 0 } as EventResult;
         }
-        const results = await writeBatch([
-          {
-            sql: `UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-                  WHERE run_id = ? AND status = 'pending'`,
-            args: [nowStr, nowStr, runId],
-          },
-          append({ payload: {}, guard: 'changed' }),
-        ]);
+        const results = await writeBatch(
+          [
+            {
+              sql: `UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
+                    WHERE run_id = ? AND status = 'pending'`,
+              args: [atStr, atStr, runId],
+            },
+            append({ payload: {}, guard: 'changed' }),
+          ],
+          batchFence
+        );
         const run = rowToRun((await getRunRow(runId))!);
         if (results[1].rows.length === 0) {
           if (isTerminalWorkflowRunStatus(run.status)) {
@@ -807,9 +1348,9 @@ export function createStorage(config: StorageConfig): Storage {
               run.status
             );
           }
-          return { run: filterRun(run, entityRD) } as EventResult;
+          return { run: filterRun(run, entityRD), allocated: 0 } as EventResult;
         }
-        return finish(results[1].rows[0], { run: filterRun(run, entityRD) });
+        return finish(results[1].rows[0], { run: filterRun(run, entityRD) }, 1);
       }
 
       case 'run_completed':
@@ -827,23 +1368,26 @@ export function createStorage(config: StorageConfig): Storage {
           set = `status = 'cancelled'`;
           setArgs = [];
         }
-        const results = await writeBatch([
-          {
-            sql: `UPDATE workflow_runs SET ${set}, completed_at = ?, updated_at = ?
-                  WHERE run_id = ? AND status NOT IN ${TERMINAL_RUN_SQL}`,
-            args: [...setArgs, nowStr, nowStr, runId],
-          },
-          append({ guard: 'changed' }),
-          // A run that ended releases its hook tokens and its waits.
-          {
-            sql: `DELETE FROM workflow_hooks WHERE run_id = ? AND (SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`,
-            args: [runId, runId],
-          },
-          {
-            sql: `DELETE FROM workflow_waits WHERE run_id = ? AND (SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`,
-            args: [runId, runId],
-          },
-        ]);
+        const results = await writeBatch(
+          [
+            {
+              sql: `UPDATE workflow_runs SET ${set}, completed_at = ?, updated_at = ?
+                    WHERE run_id = ? AND status NOT IN ${TERMINAL_RUN_SQL}`,
+              args: [...setArgs, atStr, atStr, runId],
+            },
+            append({ guard: 'changed' }),
+            // A run that ended releases its hook tokens and its waits.
+            {
+              sql: `DELETE FROM workflow_hooks WHERE run_id = ? AND (SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`,
+              args: [runId, runId],
+            },
+            {
+              sql: `DELETE FROM workflow_waits WHERE run_id = ? AND (SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`,
+              args: [runId, runId],
+            },
+          ],
+          batchFence
+        );
         if (results[1].rows.length === 0) {
           const run = rowToRun((await getRunRow(runId))!);
           if (data.eventType === 'run_cancelled' && run.status === 'cancelled') {
@@ -855,7 +1399,7 @@ export function createStorage(config: StorageConfig): Storage {
         }
         const run = rowToRun((await getRunRow(runId))!);
         const purged = await purgeRunIfRequested(runId);
-        return finish(results[1].rows[0], { run: filterRun(purged ?? run, entityRD) });
+        return finish(results[1].rows[0], { run: filterRun(purged ?? run, entityRD) }, 1);
       }
 
       case 'attr_set': {
@@ -893,17 +1437,20 @@ export function createStorage(config: StorageConfig): Storage {
             );
           }
           const previousBlob = (row.attributes ?? null) as InValue;
-          const results = await writeBatch([
-            {
-              sql: `UPDATE workflow_runs SET attributes = ?, updated_at = ?
-                    WHERE run_id = ? AND attributes IS ? AND status NOT IN ${TERMINAL_RUN_SQL}`,
-              args: [encodeCbor(next), nowStr, runId, previousBlob],
-            },
-            append({ guard: 'changed' }),
-          ]);
+          const results = await writeBatch(
+            [
+              {
+                sql: `UPDATE workflow_runs SET attributes = ?, updated_at = ?
+                      WHERE run_id = ? AND attributes IS ? AND status NOT IN ${TERMINAL_RUN_SQL}`,
+                args: [encodeCbor(next), atStr, runId, previousBlob],
+              },
+              append({ guard: 'changed' }),
+            ],
+            batchFence
+          );
           if (results[1].rows.length > 0) {
             const run = rowToRun((await getRunRow(runId))!);
-            return finish(results[1].rows[0], { run: filterRun(run, entityRD) });
+            return finish(results[1].rows[0], { run: filterRun(run, entityRD) }, 1);
           }
         }
         throw new WorkflowWorldError(
@@ -913,31 +1460,34 @@ export function createStorage(config: StorageConfig): Storage {
       }
 
       // =======================================================================
-      // Step lifecycle
+      // Step lifecycle (per-entity, spec <= 8)
       // =======================================================================
       case 'step_created': {
         const stepId = data.correlationId;
         let results: ResultSet[];
         try {
-          results = await writeBatch([
-            {
-              sql: `INSERT INTO workflow_steps (id, run_id, step_id, step_name, status, input, attempt, spec_version, created_at, updated_at)
-                    SELECT ?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?
-                    WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
-              args: [
-                `${runId}-${stepId}`,
-                runId,
-                stepId,
-                data.eventData.stepName,
-                encodeCbor(data.eventData.input),
-                specVersion,
-                nowStr,
-                nowStr,
-                runId,
-              ],
-            },
-            append({ guard: 'changed' }),
-          ]);
+          results = await writeBatch(
+            [
+              {
+                sql: `INSERT INTO workflow_steps (id, run_id, step_id, step_name, status, input, attempt, spec_version, created_at, updated_at)
+                      SELECT ?, ?, ?, ?, 'pending', ?, 0, ?, ?, ?
+                      WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+                args: [
+                  `${runId}-${stepId}`,
+                  runId,
+                  stepId,
+                  data.eventData.stepName,
+                  encodeCbor(data.eventData.input),
+                  eventSpecVersion,
+                  atStr,
+                  atStr,
+                  runId,
+                ],
+              },
+              append({ guard: 'changed' }),
+            ],
+            batchFence
+          );
         } catch (error) {
           if (isUniqueViolation(error)) {
             throw new EntityConflictError(`Step "${stepId}" already exists`);
@@ -950,7 +1500,7 @@ export function createStorage(config: StorageConfig): Storage {
           );
         }
         const step = rowToStep((await getStepRow(runId, stepId))!);
-        return finish(results[1].rows[0], { step: filterStep(step, entityRD) });
+        return finish(results[1].rows[0], { step: filterStep(step, entityRD) }, 1);
       }
 
       case 'step_started': {
@@ -1006,9 +1556,9 @@ export function createStorage(config: StorageConfig): Storage {
                 stepId,
                 String(startEventData.stepName),
                 encodeCbor(lazyInput),
-                specVersion,
-                nowStr,
-                nowStr,
+                eventSpecVersion,
+                atStr,
+                atStr,
                 runId,
               ],
             },
@@ -1028,14 +1578,17 @@ export function createStorage(config: StorageConfig): Storage {
                   WHERE id = ? AND status NOT IN ${TERMINAL_STEP_SQL}
                     AND (retry_after IS NULL OR retry_after <= ?)
                     AND (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
-            args: [nowStr, nowStr, `${runId}-${stepId}`, nowStr, runId],
+            args: [atStr, atStr, `${runId}-${stepId}`, nowStr, runId],
           },
-          append({ payload: { eventData: data.eventData ? startEventData : undefined }, guard: 'changed' })
+          append({
+            payload: { eventData: data.eventData ? startEventData : undefined },
+            guard: 'changed',
+          })
         );
 
         let results: ResultSet[];
         try {
-          results = await writeBatch(statements);
+          results = await writeBatch(statements, batchFence);
         } catch (error) {
           if (isUniqueViolation(error)) {
             throw new EntityConflictError(`Step "${stepId}" already created`);
@@ -1052,10 +1605,17 @@ export function createStorage(config: StorageConfig): Storage {
           return stepNotUpdated(stepId);
         }
         const step = rowToStep((await getStepRow(runId, stepId))!);
-        return finish(eventRows[0], {
-          step: filterStep(step, entityRD),
-          ...(lazyStepStart ? { stepCreated: true as const } : {}),
-        });
+        const allocated = lazyStepStart
+          ? results[1].rows.length + eventRows.length
+          : eventRows.length;
+        return finish(
+          eventRows[0],
+          {
+            step: filterStep(step, entityRD),
+            ...(lazyStepStart ? { stepCreated: true as const } : {}),
+          },
+          allocated
+        );
       }
 
       case 'step_completed':
@@ -1067,10 +1627,10 @@ export function createStorage(config: StorageConfig): Storage {
         let runGuard = '';
         if (data.eventType === 'step_completed') {
           set = `status = 'completed', output = ?, completed_at = ?`;
-          setArgs = [encodeCbor(data.eventData.result), nowStr];
+          setArgs = [encodeCbor(data.eventData.result), atStr];
         } else if (data.eventType === 'step_failed') {
           set = `status = 'failed', error = ?, completed_at = ?`;
-          setArgs = [encodeCbor(data.eventData.error), nowStr];
+          setArgs = [encodeCbor(data.eventData.error), atStr];
         } else {
           set = `status = 'pending', error = ?, retry_after = ?`;
           setArgs = [encodeCbor(data.eventData.error), toIso(data.eventData.retryAfter)];
@@ -1078,14 +1638,17 @@ export function createStorage(config: StorageConfig): Storage {
           // but a retry schedules more work, which an ended run never runs.
           runGuard = `AND (status = 'running' OR (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL})`;
         }
-        const results = await writeBatch([
-          {
-            sql: `UPDATE workflow_steps SET ${set}, updated_at = ?
-                  WHERE id = ? AND status NOT IN ${TERMINAL_STEP_SQL} ${runGuard}`,
-            args: [...setArgs, nowStr, `${runId}-${stepId}`, ...(runGuard ? [runId] : [])],
-          },
-          append({ guard: 'changed' }),
-        ]);
+        const results = await writeBatch(
+          [
+            {
+              sql: `UPDATE workflow_steps SET ${set}, updated_at = ?
+                    WHERE id = ? AND status NOT IN ${TERMINAL_STEP_SQL} ${runGuard}`,
+              args: [...setArgs, atStr, `${runId}-${stepId}`, ...(runGuard ? [runId] : [])],
+            },
+            append({ guard: 'changed' }),
+          ],
+          batchFence
+        );
         if (results[1].rows.length === 0) {
           return stepNotUpdated(stepId);
         }
@@ -1097,7 +1660,7 @@ export function createStorage(config: StorageConfig): Storage {
           await purgeRunIfRequested(runId);
         }
         const step = rowToStep((await getStepRow(runId, stepId))!);
-        return finish(results[1].rows[0], { step: filterStep(step, entityRD) });
+        return finish(results[1].rows[0], { step: filterStep(step, entityRD) }, 1);
       }
 
       // =======================================================================
@@ -1107,13 +1670,16 @@ export function createStorage(config: StorageConfig): Storage {
         const hookId = data.correlationId;
         const { token } = data.eventData;
         const conflict = async (conflictingRunId: string | undefined) => {
-          const [result] = await writeBatch([
-            append({
-              eventType: 'hook_conflict',
-              payload: { eventData: { token, conflictingRunId } },
-            }),
-          ]);
-          return finish(result.rows[0]);
+          const [result] = await writeBatch(
+            [
+              append({
+                eventType: 'hook_conflict',
+                payload: { eventData: { token, conflictingRunId } },
+              }),
+            ],
+            batchFence
+          );
+          return finish(result.rows[0], {}, 1);
         };
         const owner = await client.execute({
           sql: 'SELECT hook_id, run_id FROM workflow_hooks WHERE token = ?',
@@ -1128,26 +1694,29 @@ export function createStorage(config: StorageConfig): Storage {
         }
         let results: ResultSet[];
         try {
-          results = await writeBatch([
-            {
-              sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, created_at, updated_at)
-                    SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, ?, ?, ?, ?
-                    WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
-              args: [
-                hookId,
-                runId,
-                token,
-                encodeCbor(data.eventData.metadata),
-                specVersion,
-                data.eventData.isWebhook === undefined ? null : data.eventData.isWebhook ? 1 : 0,
-                data.eventData.isSystem ? 1 : 0,
-                nowStr,
-                nowStr,
-                runId,
-              ],
-            },
-            append({ guard: 'changed' }),
-          ]);
+          results = await writeBatch(
+            [
+              {
+                sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, created_at, updated_at)
+                      SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, ?, ?, ?, ?
+                      WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+                args: [
+                  hookId,
+                  runId,
+                  token,
+                  encodeCbor(data.eventData.metadata),
+                  eventSpecVersion,
+                  data.eventData.isWebhook === undefined ? null : data.eventData.isWebhook ? 1 : 0,
+                  data.eventData.isSystem ? 1 : 0,
+                  atStr,
+                  atStr,
+                  runId,
+                ],
+              },
+              append({ guard: 'changed' }),
+            ],
+            batchFence
+          );
         } catch (error) {
           if (!isUniqueViolation(error)) throw error;
           const raced = await client.execute({
@@ -1170,60 +1739,71 @@ export function createStorage(config: StorageConfig): Storage {
           sql: 'SELECT * FROM workflow_hooks WHERE hook_id = ?',
           args: [hookId],
         });
-        return finish(results[1].rows[0], {
-          hook: filterHook(rowToHook(hookRow.rows[0]), entityRD),
-        });
+        return finish(
+          results[1].rows[0],
+          {
+            hook: filterHook(rowToHook(hookRow.rows[0]), entityRD),
+          },
+          1
+        );
       }
 
       case 'hook_received': {
         // The existence check is in the INSERT itself, so a delivery cannot
         // commit after the disposal it races.
-        const [result] = await writeBatch([
-          append({ guard: { hookExists: data.correlationId } }),
-        ]);
+        const [result] = await writeBatch(
+          [append({ guard: { hookExists: data.correlationId } })],
+          batchFence
+        );
         if (result.rows.length === 0) {
           throw new HookNotFoundError(data.correlationId);
         }
-        return finish(result.rows[0]);
+        return finish(result.rows[0], {}, 1);
       }
 
       case 'hook_disposed': {
-        const results = await writeBatch([
-          {
-            sql: 'DELETE FROM workflow_hooks WHERE hook_id = ? AND run_id = ?',
-            args: [data.correlationId, runId],
-          },
-          append({ guard: 'changed' }),
-        ]);
+        const results = await writeBatch(
+          [
+            {
+              sql: 'DELETE FROM workflow_hooks WHERE hook_id = ? AND run_id = ?',
+              args: [data.correlationId, runId],
+            },
+            append({ guard: 'changed' }),
+          ],
+          batchFence
+        );
         if (results[1].rows.length === 0) {
           throw new HookNotFoundError(data.correlationId);
         }
-        return finish(results[1].rows[0]);
+        return finish(results[1].rows[0], {}, 1);
       }
 
       // =======================================================================
-      // Waits
+      // Waits (per-entity, spec <= 8)
       // =======================================================================
       case 'wait_created': {
         let results: ResultSet[];
         try {
-          results = await writeBatch([
-            {
-              sql: `INSERT INTO workflow_waits (run_id, wait_id, status, resume_at, spec_version, created_at, updated_at)
-                    SELECT ?, ?, 'waiting', ?, ?, ?, ?
-                    WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
-              args: [
-                runId,
-                data.correlationId,
-                toIso(data.eventData.resumeAt),
-                specVersion,
-                nowStr,
-                nowStr,
-                runId,
-              ],
-            },
-            append({ guard: 'changed' }),
-          ]);
+          results = await writeBatch(
+            [
+              {
+                sql: `INSERT INTO workflow_waits (run_id, wait_id, status, resume_at, spec_version, created_at, updated_at)
+                      SELECT ?, ?, 'waiting', ?, ?, ?, ?
+                      WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+                args: [
+                  runId,
+                  data.correlationId,
+                  toIso(data.eventData.resumeAt),
+                  eventSpecVersion,
+                  atStr,
+                  atStr,
+                  runId,
+                ],
+              },
+              append({ guard: 'changed' }),
+            ],
+            batchFence
+          );
         } catch (error) {
           if (isUniqueViolation(error)) {
             throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
@@ -1237,20 +1817,23 @@ export function createStorage(config: StorageConfig): Storage {
           sql: 'SELECT * FROM workflow_waits WHERE run_id = ? AND wait_id = ?',
           args: [runId, data.correlationId],
         });
-        return finish(results[1].rows[0], { wait: rowToWait(waitRow.rows[0]) });
+        return finish(results[1].rows[0], { wait: rowToWait(waitRow.rows[0]) }, 1);
       }
 
       case 'wait_completed': {
         let results: ResultSet[];
         try {
-          results = await writeBatch([
-            {
-              sql: `UPDATE workflow_waits SET status = 'completed', completed_at = ?, updated_at = ?
-                    WHERE run_id = ? AND wait_id = ? AND status = 'waiting'`,
-              args: [nowStr, nowStr, runId, data.correlationId],
-            },
-            append({ guard: 'changed' }),
-          ]);
+          results = await writeBatch(
+            [
+              {
+                sql: `UPDATE workflow_waits SET status = 'completed', completed_at = ?, updated_at = ?
+                      WHERE run_id = ? AND wait_id = ? AND status = 'waiting'`,
+                args: [atStr, atStr, runId, data.correlationId],
+              },
+              append({ guard: 'changed' }),
+            ],
+            batchFence
+          );
         } catch (error) {
           if (isUniqueViolation(error)) {
             throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
@@ -1269,7 +1852,7 @@ export function createStorage(config: StorageConfig): Storage {
           }
           throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
         }
-        return finish(results[1].rows[0], { wait: rowToWait(waitRow.rows[0]) });
+        return finish(results[1].rows[0], { wait: rowToWait(waitRow.rows[0]) }, 1);
       }
 
       default:
@@ -1382,6 +1965,7 @@ export function createStorage(config: StorageConfig): Storage {
       },
 
       async list(params) {
+        const snapshot = await readSnapshot(params.runId);
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         const limit = params.pagination?.limit ?? 10000;
         const cursor = params.pagination?.cursor;
@@ -1404,6 +1988,7 @@ export function createStorage(config: StorageConfig): Storage {
           data,
           cursor: hasMore ? (data[data.length - 1]?.eventId ?? null) : null,
           hasMore,
+          ...(snapshot ? { snapshot } : {}),
         };
       },
 

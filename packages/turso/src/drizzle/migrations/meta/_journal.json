@@ -36,6 +36,20 @@
       "when": 1796620582448,
       "tag": "0004_add_run_expired_at",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796679738938,
+      "tag": "0005_spec9_in_band_fence",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796681221478,
+      "tag": "0006_spec10_rate_limits",
+      "breakpoints": true
     }
   ]
 }

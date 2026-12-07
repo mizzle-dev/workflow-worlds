@@ -308,6 +308,10 @@ The implementation throws the Workflow 5 error classes from `@workflow/errors`, 
 
 7. **SQLite Concurrency**: WAL (Write-Ahead Logging) mode is enabled automatically for better concurrent access. A 5-second busy timeout is configured to handle lock contention gracefully
 
+## Upgrade Notes (spec 9 in-band fence)
+
+- Run `pnpm exec workflow-turso-setup` before you start this version. It applies migration `0005`, which adds the events' `seq_in_band` column, the fence's tripwire table and the queue's delivery counts. Without `0005` every event write fails with `no such column: seq_in_band`. Runs and queued messages written before the upgrade carry over.
+
 ## Upgrade Notes (run retention)
 
 - Run `pnpm exec workflow-turso-setup` before you start this version. It applies migration `0004`, which adds the runs' `expired_at` column. Without it, a run started with `experimental_retention: 0` fails its purge with `no such column: expired_at` when it finishes. Other runs are unaffected.

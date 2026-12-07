@@ -32,8 +32,9 @@ import {
   applyAttributeChanges,
   entityResolveData,
   FIRST_EVENT_SLOT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
-  isLegacySpecVersion,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
@@ -46,6 +47,7 @@ import {
   type AnyEventRequest,
   type CreateEventParams,
   type Event,
+  type EventLogSnapshot,
   type EventResult,
   type EventsResolveData,
   type GetHookParams,
@@ -64,6 +66,21 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import {
+  eventTime,
+  fenceFor,
+  isFencedRunModel,
+  isStepOrWaitEvent,
+  parseFence,
+  refuseStaleFirst,
+  resilientStartRefusal,
+  runModel,
+  spec9AppendRefusal,
+  stepStartAttempt,
+  supersededError,
+  type Fence,
+} from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 
 // Monotonic ULID factory ensures IDs are always increasing
@@ -84,9 +101,13 @@ interface Store {
   steps: Map<string, Step>;
   /** Each run's log, in position order: index i holds position i + 1. */
   events: Map<string, Event[]>;
+  /** In-band event count per spec >= 9 run. Absent for earlier runs. */
+  seqInBand: Map<string, number>;
   hooks: Map<string, Hook>;
   hookIdsByToken: Map<string, string>;
   waits: Map<string, Wait>;
+  /** Each rate limit key's `tat` in microseconds: its next free slot. */
+  rateTat: Map<string, number>;
 }
 
 function entityKey(runId: string, id: string): string {
@@ -110,12 +131,7 @@ function filterStep(step: Step, resolveData: ResolveData = 'all'): Step {
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  const cloned = deepClone(event);
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = cloned as Event & { eventData?: unknown };
-    return rest as Event;
-  }
-  return stripEventDataRefs(cloned, resolveData);
+  return stripEventDataRefs(deepClone(event), resolveData);
 }
 
 function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
@@ -164,10 +180,18 @@ export function createStorage(options: StorageOptions = {}): Storage {
     runs: new Map(),
     steps: new Map(),
     events: new Map(),
+    seqInBand: new Map(),
     hooks: new Map(),
     hookIdsByToken: new Map(),
     waits: new Map(),
+    rateTat: new Map(),
   };
+
+  function readSnapshot(runId: string): EventLogSnapshot | undefined {
+    const seqInBand = store.seqInBand.get(runId);
+    if (seqInBand === undefined) return undefined;
+    return { seq: (store.events.get(runId) ?? []).length, seqInBand };
+  }
 
   /** Appends an event at the run's next position. */
   function append(runId: string, body: Record<string, unknown>): Event {
@@ -222,9 +246,11 @@ export function createStorage(options: StorageOptions = {}): Storage {
   /**
    * Deletes a finished run's user data when it asked for zero retention (see
    * retention.ts). Idempotent, so it also runs after a step write lands on
-   * an ended run, which purges what that write stored.
+   * an ended run, which purges what that write stored. Synchronous, so no
+   * other write runs between a write and its purge; `createEvent` drops the
+   * run's stream chunks once the write's count is settled.
    */
-  async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+  function purgeRunIfRequested(runId: string): WorkflowRun | undefined {
     const current = store.runs.get(runId);
     if (!current || !purgesOnFinish(current)) return undefined;
     const { run, stub } = purgedRun(current, new Date());
@@ -239,7 +265,6 @@ export function createStorage(options: StorageOptions = {}): Storage {
     for (const [hookId, hook] of store.hooks) {
       if (hook.runId === runId) store.hooks.set(hookId, purgedHook(hook, stub));
     }
-    await options.purgeRunStreams?.(runId);
     return run;
   }
 
@@ -307,6 +332,9 @@ export function createStorage(options: StorageOptions = {}): Storage {
       updatedAt: now,
     } as WorkflowRun;
     store.runs.set(runId, run);
+    if (isFencedRunModel(runModel(specVersion))) {
+      store.seqInBand.set(runId, IN_BAND_SEQ_AT_RUN_CREATION);
+    }
     const event = append(runId, {
       eventType: 'run_created',
       correlationId,
@@ -317,11 +345,205 @@ export function createStorage(options: StorageOptions = {}): Storage {
     return { run, event };
   }
 
+  function appendStepOrWait9(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): EventResult {
+    const refusal = spec9AppendRefusal(currentRun, data, fence);
+    if (refusal) throw refusal;
+
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId!;
+
+    switch (data.eventType) {
+      case 'step_created': {
+        const key = entityKey(runId, correlationId);
+        if (!store.steps.has(key)) {
+          store.steps.set(key, {
+            runId,
+            stepId: correlationId,
+            stepName: data.eventData.stepName,
+            status: 'pending',
+            input: deepClone(data.eventData.input),
+            attempt: 0,
+            createdAt: at,
+            updatedAt: at,
+            specVersion,
+          });
+        }
+        break;
+      }
+
+      case 'step_started': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        const ed = (data.eventData ?? {}) as Record<string, unknown>;
+        const attempt = stepStartAttempt(data) ?? (existing ? existing.attempt + 1 : 1);
+        if (!existing) {
+          store.steps.set(key, {
+            runId,
+            stepId: correlationId,
+            stepName: typeof ed.stepName === 'string' ? ed.stepName : '',
+            status: 'running',
+            input: ed.input !== undefined ? deepClone(ed.input) : undefined,
+            attempt,
+            startedAt: at,
+            createdAt: at,
+            updatedAt: at,
+            specVersion,
+          });
+        } else if (!isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            stepName: existing.stepName || (typeof ed.stepName === 'string' ? ed.stepName : ''),
+            input:
+              existing.input !== undefined
+                ? existing.input
+                : ed.input !== undefined
+                  ? deepClone(ed.input)
+                  : undefined,
+            status: 'running',
+            attempt,
+            startedAt: existing.startedAt ?? at,
+            retryAfter: undefined,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'step_retrying': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        if (existing && !isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            status: 'pending',
+            error: deepClone(data.eventData.error),
+            retryAfter: data.eventData.retryAfter,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'step_completed': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        if (existing && !isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            status: 'completed',
+            output: deepClone(data.eventData.result),
+            completedAt: at,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'step_failed': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        if (existing && !isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            status: 'failed',
+            error: deepClone(data.eventData.error),
+            completedAt: at,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'wait_created': {
+        const key = entityKey(runId, correlationId);
+        if (!store.waits.has(key)) {
+          store.waits.set(key, {
+            waitId: correlationId,
+            runId,
+            status: 'waiting',
+            resumeAt: data.eventData.resumeAt,
+            createdAt: at,
+            updatedAt: at,
+            specVersion,
+          });
+        }
+        break;
+      }
+
+      case 'wait_completed': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.waits.get(key);
+        if (existing) {
+          store.waits.set(key, {
+            ...existing,
+            status: 'completed',
+            completedAt: at,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+    }
+
+    const event = append(runId, {
+      eventType: data.eventType,
+      correlationId,
+      eventData: 'eventData' in data ? deepClone(data.eventData) : undefined,
+      specVersion,
+      createdAt: at,
+    });
+    // An outcome may settle after its run ended.
+    purgeRunIfRequested(runId);
+    return {
+      event: filterEvent(event, resolveData),
+      ...(skipped(runId, event, eventCount, resolveData) ?? {}),
+    } as EventResult;
+  }
+
+  /** A spec 10 rate write: the reservation and its event commit together. */
+  function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): EventResult {
+    const runId = currentRun.runId;
+    const callEvents = (store.events.get(runId) ?? []).filter(
+      (event) => event.correlationId === data.correlationId
+    );
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+    const tatUs = plan.kind === 'reserve' ? store.rateTat.get(plan.call.key) : undefined;
+    const { event: rate, reserved } = decideRateWrite(plan, tatUs, Date.now(), at);
+    if (reserved) store.rateTat.set(reserved.key, reserved.tatUs);
+    const event = append(runId, {
+      ...rate,
+      correlationId: data.correlationId,
+      specVersion,
+      createdAt: at,
+    });
+    return {
+      event: filterEvent(event, resolveData),
+      ...(skipped(runId, event, eventCount, resolveData) ?? {}),
+    } as EventResult;
+  }
+
   async function createEvent(
     runId: string | null,
     data: AnyEventRequest,
     params?: CreateEventParams
   ): Promise<EventResult> {
+    const fence = parseFence(data, params);
     const resolveData: EventsResolveData = params?.resolveData ?? 'all';
     const entityRD = entityResolveData(resolveData);
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
@@ -339,7 +561,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
         ...eventData
       } = data.eventData;
       const { run, event } = createRun(effectiveRunId, eventData, specVersion, data.correlationId, now);
-      return { event: filterEvent(event, resolveData), run: filterRun(run, entityRD) };
+      return { event: filterEvent(event, resolveData), run: filterRun(run, entityRD), allocated: 1 };
     }
 
     if (!runId) {
@@ -354,38 +576,89 @@ export function createStorage(options: StorageOptions = {}): Storage {
       throw new WorkflowWorldError(`${data.eventType} requires a correlationId`, { status: 400 });
     }
 
-    // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
-    if (data.eventType === 'run_started' && !store.runs.has(runId) && data.eventData) {
-      const startData = data.eventData;
-      if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
-        createRun(
-          runId,
-          {
-            deploymentId: startData.deploymentId,
-            workflowName: startData.workflowName,
-            input: startData.input,
-            executionContext: startData.executionContext,
-            attributes: startData.attributes,
-            allowReservedAttributes: startData.allowReservedAttributes,
-            encryptionPublicKey: startData.encryptionPublicKey,
-          },
-          specVersion,
-          undefined,
-          now
-        );
+    return refuseStaleFirst(
+      runId,
+      fence,
+      async () => readSnapshot(runId),
+      async () => {
+        // Resilient start: a run_started for a run whose run_created never landed
+        // carries what it takes to create the run here.
+        if (data.eventType === 'run_started' && !store.runs.has(runId) && data.eventData) {
+          const startData = data.eventData;
+          if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+            const refusal = resilientStartRefusal(runId, specVersion, fence);
+            if (refusal) throw refusal;
+            createRun(
+              runId,
+              {
+                deploymentId: startData.deploymentId,
+                workflowName: startData.workflowName,
+                input: startData.input,
+                executionContext: startData.executionContext,
+                attributes: startData.attributes,
+                allowReservedAttributes: startData.allowReservedAttributes,
+                encryptionPublicKey: startData.encryptionPublicKey,
+              },
+              specVersion,
+              undefined,
+              now
+            );
+          }
+        }
+
+        const currentRun = store.runs.get(runId);
+        if (!currentRun) throw new WorkflowRunNotFoundError(runId);
+        if (requiresNewerWorld(currentRun.specVersion)) {
+          throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
+        }
+
+        const model = runModel(currentRun.specVersion);
+        if (model === 'legacy') {
+          return handleLegacyEvent(currentRun, data, resolveData);
+        }
+
+        const fence9 = fenceFor(model, fence);
+        const at = eventTime(fence9, params, now);
+        let baseInBand = 0;
+        if (fence9.kind === 'in-band') {
+          baseInBand = store.seqInBand.get(runId) ?? IN_BAND_SEQ_AT_RUN_CREATION;
+          if (baseInBand !== fence9.expectedSeqInBand) {
+            throw supersededError(runId, fence9.expectedSeqInBand, {
+              seq: (store.events.get(runId) ?? []).length,
+              seqInBand: baseInBand,
+            });
+          }
+        }
+
+        const logBefore = (store.events.get(runId) ?? []).length;
+        const result =
+          model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)
+            ? appendStepOrWait9(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount)
+            : isRateEventType(data.eventType)
+              ? appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount)
+              : applyPerEntityEvent(currentRun, data, at, specVersion, resolveData, entityRD, params);
+        const allocated = (store.events.get(runId) ?? []).length - logBefore;
+        if (fence9.kind === 'in-band' && allocated > 0) {
+          store.seqInBand.set(runId, baseInBand + allocated);
+        }
+        if (purgesOnFinish(store.runs.get(runId)!)) {
+          await options.purgeRunStreams?.(runId);
+        }
+        return { ...result, allocated };
       }
-    }
+    );
+  }
 
-    const currentRun = store.runs.get(runId);
-    if (!currentRun) throw new WorkflowRunNotFoundError(runId);
-    if (requiresNewerWorld(currentRun.specVersion)) {
-      throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
-    }
-    if (isLegacySpecVersion(currentRun.specVersion)) {
-      return handleLegacyEvent(currentRun, data, resolveData);
-    }
-
+  function applyPerEntityEvent(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    now: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    entityRD: ResolveData,
+    params?: CreateEventParams
+  ): EventResult {
+    const runId = currentRun.runId;
     const runIsTerminal = isTerminalWorkflowRunStatus(currentRun.status);
     const lazyStepStart = data.eventType === 'step_started' && isChildEntityCreationEvent(data);
     const body: Record<string, unknown> = {
@@ -477,7 +750,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
         // A run that ended releases its hook tokens and its waits.
         dropRunHooksAndWaits(runId);
         const event = append(runId, body);
-        const purged = await purgeRunIfRequested(runId);
+        const purged = purgeRunIfRequested(runId);
         return finish(event, { run: filterRun(purged ?? run, entityRD) });
       }
 
@@ -644,7 +917,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
         store.steps.set(key, step);
         const event = append(runId, body);
         // A step still running when its run ended may settle afterwards.
-        if (runIsTerminal && (await purgeRunIfRequested(runId))) {
+        if (runIsTerminal && purgeRunIfRequested(runId)) {
           return finish(event, { step: filterStep(store.steps.get(key)!, entityRD) });
         }
         return finish(event, { step: filterStep(step, entityRD) });
@@ -811,6 +1084,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
       },
 
       async list(params: ListEventsParams) {
+        const snapshot = readSnapshot(params.runId);
         const result = page(store.events.get(params.runId) ?? [], (e) => e.eventId, params.pagination, {
           limit: 10000,
           sortOrder: 'asc',
@@ -818,6 +1092,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
         return {
           ...result,
           data: result.data.map((event) => filterEvent(event, params.resolveData)),
+          ...(snapshot ? { snapshot } : {}),
         };
       },
 

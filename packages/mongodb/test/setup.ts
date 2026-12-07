@@ -19,6 +19,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 let container: Awaited<ReturnType<typeof MongoDBContainer.prototype.start>> | null = null;
 let mongoClient: MongoClient | undefined;
 let startedLocalContainer = false;
+let setInBandFenceEnv = false;
 
 beforeAll(async () => {
   // Skip testcontainers if env var is already set (e.g., GitHub Actions services)
@@ -35,6 +36,10 @@ beforeAll(async () => {
   console.log('MongoDB container started:', connectionString);
 
   process.env.WORKFLOW_MONGODB_URI = connectionString;
+  if (process.env.WORKFLOW_MONGODB_IN_BAND_FENCE === undefined) {
+    process.env.WORKFLOW_MONGODB_IN_BAND_FENCE = 'true';
+    setInBandFenceEnv = true;
+  }
 }, 120_000);
 
 afterAll(async () => {
@@ -52,6 +57,10 @@ afterAll(async () => {
   if (startedLocalContainer) {
     delete process.env.WORKFLOW_MONGODB_URI;
     startedLocalContainer = false;
+  }
+  if (setInBandFenceEnv) {
+    delete process.env.WORKFLOW_MONGODB_IN_BAND_FENCE;
+    setInBandFenceEnv = false;
   }
 });
 

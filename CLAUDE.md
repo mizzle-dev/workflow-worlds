@@ -75,9 +75,14 @@ See `slot-identity.ts` in `@workflow-worlds/testing` for the contract tests.
 
 Use `structuredClone()`, NOT `JSON.parse(JSON.stringify())`. The core mutates returned objects, and JSON serialization breaks Date objects.
 
-### TTL-Based Idempotency
+### Idempotency and Deduplication by Spec Version
 
-**Do NOT use inflight tracking** - it deadlocks workflows. Use TTL-based deduplication (5 seconds) to catch network retries only. Each step has a unique idempotency key, so workflow duration doesn't affect idempotency.
+Queue deduplication depends on the message's spec version (`dedupeMode(classifyMessage(payload))` in `src/spec9.ts`):
+
+| Message class | Deduplication rule |
+|---------------|--------------------|
+| Spec <= 8, unstamped, or health check | 5-second TTL deduplication. Do NOT use inflight tracking on spec 8 messages — spec 8 orchestrators reuse keys across continuations and inflight tracking deadlocks them. |
+| Spec >= 9 keyed sends (step messages and timer hops) | Deduplicate while the first message lives (waiting, delayed, in flight, or backing off). Spec 9 orchestrator wakes carry no idempotency key; step retries redeliver the same message rather than enqueuing a new one. |
 
 ### Event Ordering
 
@@ -118,6 +123,7 @@ import {
 | The entity already exists, or the event would change an entity in a terminal state | `new EntityConflictError(message)` |
 | `run_started`, or `step_started`, on a run that already finished | `new RunExpiredError(message, runId, runStatus)` |
 | `step_started` before the step's `retryAfter` | `new TooEarlyError(message, { retryAfter: seconds })` |
+| Stale in-band write (`expectedSeqInBand` mismatch) | `new InBandSupersededError(message, snapshot)` |
 | Any other failure, such as invalid input (400) or a missing step, wait or event (404) | `new WorkflowWorldError(message, { status })` |
 
 See `packages/starter/src/storage.ts` for each case in context.
@@ -219,8 +225,8 @@ export const debug = createDebugLogger('{your-world}-world');
 
 ## Test Suites
 
-`createTestSuite()` from `@workflow/world-testing` runs 11 end-to-end suites: `addition`, `eventIds`, `idempotency`, `inBandFence`, `hooks`, `nullByte`, `queueAuth`, `errors`, `inlineExecution`, `lineage` and `resolveData`. The `inBandFence` and `queueAuth` tests skip unless the World declares those capabilities. None of the Worlds here declares them.
+`createTestSuite()` from `@workflow/world-testing` runs 11 end-to-end suites: `addition`, `eventIds`, `idempotency`, `inBandFence`, `hooks`, `nullByte`, `queueAuth`, `errors`, `inlineExecution`, `lineage` and `resolveData`. All four Worlds declare `inBandFence` and `maxConcurrency` (MongoDB declares `inBandFence` on replica sets / Atlas URIs or when `WORKFLOW_MONGODB_IN_BAND_FENCE=true`, and keeps creating spec 8 runs on standalone servers), so the `inBandFence` tests run and pass while `queueAuth` skips. Each World runs `spec.test.ts` at its default spec version (spec 9) and `spec8.test.ts` pinned to `WORKFLOW_SPEC_VERSION=8`.
 
-`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests`, `streamerTests` and `retentionTests`. See `packages/starter/test/` for how each is wired.
+`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests`, `streamerTests`, `retentionTests`, `fenceFirstTests`, `spec9EventRulesTests`, `snapshotOrderTests` and `spec9QueueTests`. Each World also runs `inBandFenceConformance` from `@workflow/world/test-support/in-band-fence-conformance.js`. See `packages/starter/test/` for how each is wired.
 
 Every test that is not skipped must pass before an implementation is complete.

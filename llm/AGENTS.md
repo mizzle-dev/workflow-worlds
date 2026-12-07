@@ -147,7 +147,7 @@ src/queue.ts
 Key patterns:
 - Serialize messages as JSON with `Uint8Array` values encoded as `{ __type: 'Uint8Array', data: '<base64>' }`. Copy `stringifyQueueMessage` and `parseQueueMessage` from `packages/starter/src/utils.ts`.
 - Deliver every message to the flow route, `/.well-known/workflow/v1/flow`. There is no separate step queue.
-- **Warning**: Don't use inflight tracking that blocks until processing completes - it deadlocks workflows
+- **Deduplication by spec version**: For spec <= 8 messages, use 5-second TTL deduplication (inflight tracking deadlocks spec 8 continuations). For spec >= 9 keyed sends (step messages and timer hops), deduplicate while the first message lives (`dedupeMode` in `src/spec9.ts`).
 
 #### 3.3 Streamer Implementation
 

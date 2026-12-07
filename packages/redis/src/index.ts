@@ -112,6 +112,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           createStreamer({ redis: client, config }),
           createQueue({
             redisUrl,
+            redis: client,
             config,
           }),
         ]);
@@ -138,9 +139,14 @@ export function createWorld(config: RedisWorldConfig = {}): World {
 
   const storage = async (): Promise<Storage> => (await ensureInitialized()).storage;
   const streams = async () => (await ensureInitialized()).streamer.streams;
+  const capabilities = { inBandFence: true, maxConcurrency: true, rateLimits: true } as const;
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, {
+      inBandFence: capabilities.inBandFence,
+      rateLimits: capabilities.rateLimits,
+    }),
+    capabilities,
 
     // =========================================================================
     // STORAGE

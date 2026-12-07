@@ -245,18 +245,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
-    services:
-      mongodb:
-        image: mongo:7
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd "mongosh --eval 'db.runCommand(\"ping\").ok'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
+      # A single-node replica set, so the World declares inBandFence.
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 60); do
+            docker exec mongo mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          docker exec mongo mongosh --quiet --eval "rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] })"
+          for i in $(seq 1 60); do
+            [ "$(docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary')" = true ] && exit 0
+            sleep 1
+          done
+          echo "The replica set never elected a primary" && exit 1
       - name: Restore upstream
         uses: actions/cache/restore@v6
         with:
@@ -316,7 +319,7 @@ jobs:
           APP_NAME: nextjs-turbopack
           DEPLOYMENT_URL: 'http://localhost:3000'
           WORKFLOW_TARGET_WORLD: '@workflow-worlds/mongodb'
-          WORKFLOW_MONGODB_URI: 'mongodb://localhost:27017'
+          WORKFLOW_MONGODB_URI: 'mongodb://localhost:27017/?replicaSet=rs0&directConnection=true'
           WORKFLOW_MONGODB_DATABASE_NAME: 'workflow'
           WORKFLOW_PUBLIC_MANIFEST: '1'
           WORKFLOW_SERVICE_URL: 'http://localhost:3000'
