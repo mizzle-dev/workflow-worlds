@@ -44,6 +44,7 @@ interface JobData {
 export interface QueueConfig {
   /**
    * Base URL for HTTP callbacks.
+   * Env: WORKFLOW_SERVICE_URL
    * Default: http://localhost:${PORT}
    */
   baseUrl?: string;
@@ -79,6 +80,9 @@ export interface QueueConfig {
 function getBaseUrl(configBaseUrl?: string): string {
   if (configBaseUrl) {
     return configBaseUrl;
+  }
+  if (process.env.WORKFLOW_SERVICE_URL) {
+    return process.env.WORKFLOW_SERVICE_URL;
   }
   const port = process.env.PORT ?? '3000';
   return `http://localhost:${port}`;

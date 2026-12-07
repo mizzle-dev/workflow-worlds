@@ -43,6 +43,7 @@ await world.start();
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORKFLOW_REDIS_URI` | Redis connection string | `redis://localhost:6379` |
+| `WORKFLOW_SERVICE_URL` | Base URL for HTTP callbacks | `http://localhost:{PORT}` |
 | `PORT` | HTTP callback port for queue workers | `3000` |
 
 ## Architecture
