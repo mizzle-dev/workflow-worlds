@@ -297,10 +297,11 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
         toSkip = Math.max(0, chunks.length + toSkip);
       }
 
-      // Chunks written before positions existed sort first and are read only
-      // by the first query. After that the reader takes positions in order.
+      // Chunks without a position, written by earlier versions, sort first by
+      // chunk ID. The reader keeps a cursor for each kind, so it also sees
+      // chunks that an earlier version writes while this reader is open.
       let lastSeq = 0;
-      let started = false;
+      let lastLegacyChunkId = '';
       let appended = false;
       let finished = false;
       let wake: (() => void) | undefined;
@@ -321,14 +322,21 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
             while (!finished) {
               appended = false;
               const rows = await chunksCollection
-                .find(started ? { streamName: name, seq: { $gt: lastSeq } } : { streamName: name })
+                .find({
+                  streamName: name,
+                  $or: [
+                    { seq: { $gt: lastSeq } },
+                    { seq: { $exists: false }, chunkId: { $gt: lastLegacyChunkId } },
+                  ],
+                })
                 .sort({ seq: 1, chunkId: 1 })
                 .toArray();
-              started = true;
               let enqueued = false;
               for (const row of rows) {
                 if (finished) return;
-                if (row.seq != null) {
+                if (row.seq == null) {
+                  lastLegacyChunkId = row.chunkId;
+                } else {
                   // The chunk before this one has not committed yet.
                   if (row.seq !== lastSeq + 1) break;
                   lastSeq = row.seq;
