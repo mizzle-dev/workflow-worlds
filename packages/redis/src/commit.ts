@@ -67,6 +67,12 @@ export interface EventAppend {
   prefix: string;
   width: number;
   body: string;
+  /**
+   * When `false`, the event is stored but does not advance the in-band count.
+   * A resilient start's synthesized `run_created` sets this: a missing count
+   * already is the creation count, and only `run_started` moves it.
+   */
+  band?: boolean;
 }
 
 export interface FencePlan {
@@ -190,6 +196,7 @@ end
 runOps(plan.ops)
 
 local reply = {1}
+local band = 0
 for _, ev in ipairs(plan.events) do
   local slot = redis.call('INCR', ev.seq)
   local eventId = ev.prefix .. string.format('%0' .. ev.width .. 'd', slot)
@@ -198,14 +205,19 @@ for _, ev in ipairs(plan.events) do
   if ev.corr and ev.corr ~= cjson.null then
     redis.call('ZADD', ev.corr, slot, eventId)
   end
+  -- band == false stores the event without moving the in-band count.
+  -- A missing count already stands at the creation count (1).
+  if ev.band ~= false then
+    band = band + 1
+  end
   table.insert(reply, eventId)
 end
 
-if plan.fence and plan.fence ~= cjson.null and #plan.events > 0 then
+if plan.fence and plan.fence ~= cjson.null and band > 0 then
   if not rawFence then
     redis.call('SET', plan.fence.k, '1')
   end
-  redis.call('INCRBY', plan.fence.k, #plan.events)
+  redis.call('INCRBY', plan.fence.k, band)
 end
 
 return reply
@@ -217,6 +229,9 @@ return reply
  * `failedGuard` is the 1-based index of the first guard that did not hold.
  * When `fence` is set, the fence is checked before any guard or write and
  * returns `superseded` on mismatch without writing or allocating anything.
+ * Each appended event advances that count unless `band` is false. A missing
+ * count starts at 1 before the advance, so a synthesized `run_created`
+ * (`band: false`) together with `run_started` lands the count at 2.
  */
 export async function commit(
   redis: Redis,

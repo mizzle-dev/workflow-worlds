@@ -129,6 +129,9 @@ class SlotTaken extends Error {}
 /** Thrown when a run ended between the read that admitted a write and its commit. */
 class RunEnded extends Error {}
 
+/** Another writer created the run before this resilient start could. */
+class ResilientLostRace extends Error {}
+
 function isMongoBinaryLike(value: unknown): value is { _bsontype: string; value: () => Buffer } {
   return (
     typeof value === 'object' &&
@@ -1037,34 +1040,142 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     let currentRun = await getRunById(runId);
 
     // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
+    // carries what it takes to create the run here. Create and start in one
+    // transaction so a 412 cannot leave run_created behind. A standalone
+    // server has no transaction, so an in-band start is refused before any
+    // write; an unfenced start still undoes a partial insert.
     if (data.eventType === 'run_started' && !currentRun && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
         const refusal = resilientStartRefusal(runId, specVersion, fence);
         if (refusal) throw refusal;
+        const validationError = validateUlidTimestamp(runId, 'wrun_');
+        if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
+        validateAttributeChanges(
+          Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+          { allowReservedAttributes: startData.allowReservedAttributes === true }
+        );
+        if (requiresNewerWorld(specVersion)) {
+          throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+        }
+        const model = runModel(specVersion);
+        const fence9 = fenceFor(model, fence);
+        if (!supportsTransactions && fence9.kind === 'in-band') {
+          throw standaloneFenceError();
+        }
+        const at = eventTime(fence9, params, now);
+        const fenced = isFencedRunModel(model);
+        const createdEventData = {
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes,
+          allowReservedAttributes: startData.allowReservedAttributes,
+          encryptionPublicKey: startData.encryptionPublicKey,
+        };
+        const run = {
+          runId,
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          status: 'running',
+          specVersion,
+          executionContext: startData.executionContext,
+          input: startData.input,
+          attributes: startData.attributes ?? {},
+          createdAt: now,
+          updatedAt: at,
+          startedAt: at,
+        } as WorkflowRun;
+        const createdDoc = stripUndefined({
+          runId,
+          eventId: slotToEventId(FIRST_EVENT_SLOT),
+          eventType: 'run_created',
+          eventData: createdEventData,
+          specVersion,
+          seqInBand: fenced ? IN_BAND_SEQ_AT_RUN_CREATION : undefined,
+          createdAt: at,
+        }) as EventDocument;
+        const startedDoc = stripUndefined({
+          runId,
+          eventId: slotToEventId(FIRST_EVENT_SLOT + 1),
+          eventType: 'run_started',
+          specVersion,
+          seqInBand: fenced
+            ? IN_BAND_SEQ_AT_RUN_CREATION + (fence9.kind === 'in-band' ? 1 : 0)
+            : undefined,
+          createdAt: at,
+        }) as EventDocument;
+        const runDoc = stripUndefined({ ...run }) as WorkflowRunDocument;
+
+        const assertOpen = async (session?: ClientSession): Promise<void> => {
+          const existing = await runsCollection.findOne({ runId }, { session });
+          if (existing) throw new ResilientLostRace();
+          if (fence9.kind !== 'in-band') return;
+          const tail = await readTail(runId, session);
+          const hasEvents = tail.slot !== null && tail.slot >= FIRST_EVENT_SLOT;
+          const currentIb = hasEvents ? tail.seqInBand : IN_BAND_SEQ_AT_RUN_CREATION;
+          if (currentIb !== fence9.expectedSeqInBand) {
+            throw supersededError(runId, fence9.expectedSeqInBand, {
+              seq: hasEvents ? (tail.slot as number) : 0,
+              seqInBand: currentIb,
+            });
+          }
+        };
+
         try {
-          await createRunEvent(
+          if (supportsTransactions) {
+            await atomically(async (session) => {
+              await assertOpen(session);
+              // Fresh copies: withTransaction may run the callback again, and
+              // insertOne stamps `_id` onto the document it is given.
+              await runsCollection.insertOne(stripUndefined({ ...run }) as WorkflowRunDocument, {
+                session,
+              });
+              await eventsCollection.insertOne(stripUndefined({ ...createdDoc }), { session });
+              await eventsCollection.insertOne(stripUndefined({ ...startedDoc }), { session });
+            });
+          } else {
+            let runInserted = false;
+            let createdInserted = false;
+            try {
+              await assertOpen();
+              await runsCollection.insertOne(runDoc);
+              runInserted = true;
+              await eventsCollection.insertOne(createdDoc);
+              createdInserted = true;
+              await eventsCollection.insertOne(startedDoc);
+            } catch (error) {
+              if (runInserted) {
+                if (createdInserted) {
+                  await eventsCollection.deleteOne({ runId, eventId: createdDoc.eventId });
+                }
+                await runsCollection.deleteOne({ runId });
+              }
+              throw error;
+            }
+          }
+          const event = toEvent(startedDoc);
+          const skipped = await reportSkipped(
             runId,
-            {
-              eventType: 'run_created',
-              specVersion,
-              eventData: {
-                deploymentId: startData.deploymentId,
-                workflowName: startData.workflowName,
-                input: startData.input,
-                executionContext: startData.executionContext,
-                attributes: startData.attributes,
-                allowReservedAttributes: startData.allowReservedAttributes,
-                encryptionPublicKey: startData.encryptionPublicKey,
-              },
-            },
+            event.eventId,
+            params?.eventCount,
             resolveData
           );
+          // Creation is synthesized for the missing run; allocated counts only
+          // the run_started this request appended (matches starter).
+          return {
+            event: filterEvent(event, resolveData),
+            run: filterRun(run, entityRD),
+            allocated: 1,
+            ...(skipped ?? {}),
+          } as EventResult;
         } catch (error) {
-          if (!EntityConflictError.is(error)) throw error;
+          if (!(error instanceof ResilientLostRace) && !isMongoDuplicateKeyError(error)) {
+            throw error;
+          }
+          currentRun = await getRunById(runId);
         }
-        currentRun = await getRunById(runId);
       }
     }
 
