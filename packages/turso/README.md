@@ -63,7 +63,7 @@ const world = createWorld({
 });
 ```
 
-To use this World, set `WORKFLOW_TARGET_WORLD=@workflow-worlds/turso`, or pass the World to `setWorld()` from `workflow/runtime` at startup.
+To use this World, set `WORKFLOW_TARGET_WORLD=@workflow-worlds/turso`, or pass the World to `setWorld()` from `workflow/runtime` at startup. On a long-running server, also call `await world.start()` to run the queue workers.
 
 ## Deploy to a serverless platform
 
@@ -71,7 +71,7 @@ On Vercel, Netlify, and other platforms that run your app as functions, use a re
 
 ### Register the World in code
 
-The runtime loads the package named by `WORKFLOW_TARGET_WORLD` with a `require()` that bundlers can't follow. The build leaves `@workflow-worlds/turso` out of the deployed function, and the first workflow call fails with `Cannot find module '@workflow-worlds/turso'`. To include the package, import it at startup and pass the World to `setWorld()`. Keep `WORKFLOW_TARGET_WORLD=@workflow-worlds/turso` set for the build and at run time.
+The runtime loads the package named by `WORKFLOW_TARGET_WORLD` with a `require()` that bundlers don't follow. The build leaves `@workflow-worlds/turso` out of the deployed function, and the first workflow call fails with `Cannot find module '@workflow-worlds/turso'`. To include the package, import it at startup and pass the World to `setWorld()`. Keep `WORKFLOW_TARGET_WORLD=@workflow-worlds/turso` set for the build and at run time. If it is unset, the Next.js plugin sets it to `vercel` on Vercel and `local` elsewhere.
 
 In Next.js, add `instrumentation.ts` next to your `app` directory:
 
@@ -86,7 +86,7 @@ export async function register() {
 }
 ```
 
-In Nitro, add a plugin and list it in `plugins` in `nitro.config.ts`:
+In Nitro v3, add a plugin and list it in `plugins` in `nitro.config.ts`:
 
 ```typescript
 import { definePlugin } from 'nitro';
@@ -102,7 +102,7 @@ export default definePlugin(() => {
 
 In a function, the World only stores messages in `queue_messages`. The workers that deliver messages to `/.well-known/workflow/v1/flow` start when you call `world.start()`, and they stop when the process exits. A function exits after its request, so with no worker running, every run stays `pending`.
 
-Run a worker on a host that keeps a process alive, such as a container or a VM. Set `baseUrl`, or `WORKFLOW_SERVICE_URL`, to the URL of your deployed app:
+Run a worker on a host that keeps a process alive, such as a container or a VM. Set `WORKFLOW_TURSO_DATABASE_URL` and `WORKFLOW_TURSO_AUTH_TOKEN` in both the deployed app and the worker, so that both use the same database. Set `baseUrl`, or `WORKFLOW_SERVICE_URL`, to the URL of your deployed app:
 
 ```typescript
 import { createWorld } from '@workflow-worlds/turso';
@@ -111,7 +111,7 @@ const world = createWorld({ baseUrl: 'https://your-app.example.com' });
 await world.start();
 ```
 
-The worker calls the flow route over the public network, and the runtime does not authenticate those calls. [Protect the route](https://github.com/mizzle-dev/workflow-worlds#workflow-5-status) at the network edge.
+The worker calls the flow route over the public network, and the runtime does not authenticate those calls. [Protect the route](https://github.com/mizzle-dev/workflow-worlds#workflow-5-status) at the network edge, for example by allowing only the worker's IP address.
 
 ## Configuration
 
