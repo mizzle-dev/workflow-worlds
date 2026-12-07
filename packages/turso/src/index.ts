@@ -205,7 +205,11 @@ export function createWorld(config: TursoWorldConfig = {}): World {
 
   return {
     specVersion: mintedSpecVersion(),
-    capabilities: { hookRetention: { active: true }, hookForceClaim: true },
+    capabilities: {
+      hookRetention: { active: true },
+      hookForceClaim: true,
+      atomicStartHook: { active: true },
+    },
 
     // =========================================================================
     // STORAGE
