@@ -1,8 +1,9 @@
 /**
  * MongoDB Streamer Implementation
  *
- * This file implements the Streamer interface using MongoDB for storage
- * and change streams for real-time notifications.
+ * This file implements the Streamer interface using MongoDB for storage.
+ * Readers poll for new chunks, and change streams or same-process writes
+ * wake them early.
  */
 
 import { EventEmitter } from 'node:events';
@@ -14,6 +15,8 @@ import type {
 } from '@workflow/world';
 import { MongoClient } from 'mongodb';
 import { debug, generateUlid } from './utils.js';
+
+const POLL_INTERVAL_MS = 100;
 
 
 /**
@@ -96,13 +99,9 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     streamRunsCollection.createIndex({ runId: 1, streamName: 1 }, { unique: true }),
   ]);
 
-  // Event emitter for real-time notifications
-  // In a single-process deployment, this works fine
-  // For multi-process, MongoDB change streams will handle distribution
-  const emitter = new EventEmitter<{
-    [key: `chunk:${string}`]: [StreamChunk];
-    [key: `close:${string}`]: [];
-  }>();
+  // Wakes readers when this process, or a change stream, sees an append.
+  // Readers poll for the rest, since a standalone server has no change streams.
+  const emitter = new EventEmitter<{ [key: `append:${string}`]: [] }>();
   emitter.setMaxListeners(100);
 
   // Set up MongoDB change stream for real-time updates (if enabled)
@@ -116,12 +115,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
 
       changeStream.on('change', (change: any) => {
         if (change.operationType === 'insert' && change.fullDocument) {
-          const chunk = change.fullDocument as StreamChunk;
-          if (chunk.eof) {
-            emitter.emit(`close:${chunk.streamName}`);
-          } else {
-            emitter.emit(`chunk:${chunk.streamName}`, chunk);
-          }
+          emitter.emit(`append:${(change.fullDocument as StreamChunk).streamName}`);
         }
       });
 
@@ -129,7 +123,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
         // Only log once and disable change streams
         if (!changeStreamDisabled) {
           changeStreamDisabled = true;
-          debug('Change streams not available (replica set required), using in-process events only');
+          debug('Change streams not available (replica set required), polling for chunks');
           try {
             await changeStream.close();
           } catch {
@@ -139,7 +133,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
         }
       });
     } catch {
-      debug('Change streams not available, using in-process events only');
+      debug('Change streams not available, polling for chunks');
     }
   }
 
@@ -177,8 +171,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
       createdAt: new Date(),
     }));
     await chunksCollection.insertMany(docs.map((doc) => ({ ...doc })), { ordered: true });
-    // Emit real-time notification (for single-process)
-    for (const doc of docs) emitter.emit(`chunk:${name}`, doc);
+    emitter.emit(`append:${name}`);
   }
 
   /** Data chunks up to the first EOF marker, in order. */
@@ -232,8 +225,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
       // Store EOF marker
       await chunksCollection.insertOne(streamChunk);
 
-      // Notify subscribers that stream is closed
-      emitter.emit(`close:${name}`);
+      emitter.emit(`append:${name}`);
     },
 
     async list(runId: string): Promise<string[]> {
@@ -276,157 +268,75 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
       requestedStartIndex = 0
     ): Promise<ReadableStream<Uint8Array>> {
       // A negative start counts back from the current end of the stream.
-      let startIndex = requestedStartIndex;
-      if (startIndex < 0) {
+      let toSkip = requestedStartIndex;
+      if (toSkip < 0) {
         const { chunks } = await loadDataChunks(name);
-        startIndex = Math.max(0, chunks.length + startIndex);
+        toSkip = Math.max(0, chunks.length + toSkip);
       }
 
-      let cleanupReader: (() => void) | undefined;
+      // Chunk IDs sort in write order, so the last one read is the cursor.
+      let cursor = '';
+      let appended = false;
+      let finished = false;
+      let wake: (() => void) | undefined;
+      const onAppend = () => {
+        appended = true;
+        wake?.();
+      };
+      const finish = () => {
+        finished = true;
+        emitter.off(`append:${name}`, onAppend);
+        wake?.();
+      };
+      emitter.on(`append:${name}`, onAppend);
+
       return new ReadableStream<Uint8Array>({
-        async start(controller) {
-          // Track chunks we've already delivered to prevent duplicates
-          const deliveredChunkIds = new Set<string>();
-
-          // Buffer for chunks that arrive during initial load
-          const bufferedEventChunks: StreamChunk[] = [];
-          let isLoadingFromStorage = true;
-          let closeRequested = false;
-          let isClosed = false;
-
-          // Helper to convert MongoDB Binary to Uint8Array
-          const toUint8Array = (data: Uint8Array | unknown): Uint8Array => {
-            if (data instanceof Uint8Array) return data;
-            return new Uint8Array((data as any).buffer || data);
-          };
-
-          const closeController = () => {
-            if (isClosed) {
-              return;
-            }
-            isClosed = true;
-            cleanup();
-            try {
-              controller.close();
-            } catch {
-              // Ignore if already closed
-            }
-          };
-
-          // Handler for new chunks (real-time)
-          const chunkHandler = (chunk: StreamChunk) => {
-            if (isClosed) {
-              return;
-            }
-            // Skip if already delivered
-            if (deliveredChunkIds.has(chunk.chunkId)) {
-              return;
-            }
-            deliveredChunkIds.add(chunk.chunkId);
-
-            // Convert MongoDB Binary to Uint8Array if needed
-            const data = toUint8Array(chunk.data);
-
-            // Skip empty chunks (except EOF)
-            if (data.byteLength === 0 && !chunk.eof) {
-              return;
-            }
-
-            if (isLoadingFromStorage) {
-              // Buffer chunks that arrive during initial load
-              bufferedEventChunks.push(chunk);
-            } else {
-              // Deliver immediately after initial load
-              if (data.byteLength > 0) {
-                // Create a copy to prevent ArrayBuffer detachment
-                controller.enqueue(Uint8Array.from(data));
+        async pull(controller) {
+          try {
+            while (!finished) {
+              appended = false;
+              const rows = await chunksCollection
+                .find({ streamName: name, chunkId: { $gt: cursor } })
+                .sort({ chunkId: 1 })
+                .toArray();
+              let enqueued = false;
+              for (const row of rows) {
+                if (finished) return;
+                const chunk = { chunkId: row.chunkId, eof: row.eof, data: chunkBytes(row.data) };
+                if (chunk.eof) {
+                  finish();
+                  controller.close();
+                  return;
+                }
+                cursor = chunk.chunkId;
+                if (toSkip > 0) {
+                  toSkip--;
+                } else if (chunk.data.byteLength > 0) {
+                  controller.enqueue(Uint8Array.from(chunk.data));
+                  enqueued = true;
+                }
+              }
+              if (enqueued) return;
+              // Writers in another process can't signal this emitter, so poll.
+              if (!appended) {
+                await new Promise<void>((resolve) => {
+                  const timer = setTimeout(resolve, POLL_INTERVAL_MS);
+                  wake = () => {
+                    clearTimeout(timer);
+                    resolve();
+                  };
+                });
+                wake = undefined;
               }
             }
-          };
-
-          // Handler for stream close
-          const closeHandler = () => {
-            // If close arrives while we're still loading persisted chunks,
-            // defer closure until we flush buffered data.
-            if (isLoadingFromStorage) {
-              closeRequested = true;
-              return;
-            }
-            closeController();
-          };
-
-          // Cleanup function
-          const cleanup = () => {
-            emitter.off(`chunk:${name}`, chunkHandler);
-            emitter.off(`close:${name}`, closeHandler);
-          };
-          cleanupReader = cleanup;
-
-          // Subscribe to events FIRST (before loading from storage)
-          emitter.on(`chunk:${name}`, chunkHandler);
-          emitter.on(`close:${name}`, closeHandler);
-
-          // Load existing chunks from storage
-          const existingChunks = await chunksCollection
-            .find({ streamName: name })
-            .sort({ chunkId: 1 })
-            .toArray();
-
-          for (let i = startIndex; i < existingChunks.length; i++) {
-            const chunk = existingChunks[i];
-
-            // Check for EOF
-            if (chunk.eof) {
-              closeController();
-              return;
-            }
-
-            // Skip if already delivered via event
-            if (deliveredChunkIds.has(chunk.chunkId)) {
-              continue;
-            }
-            deliveredChunkIds.add(chunk.chunkId);
-
-            // Convert MongoDB Binary to Uint8Array if needed
-            const data = toUint8Array(chunk.data);
-
-            // Deliver the chunk
-            if (data.byteLength > 0) {
-              // Create a copy to prevent ArrayBuffer detachment
-              controller.enqueue(Uint8Array.from(data));
-            }
-          }
-
-          // Done loading from storage
-          isLoadingFromStorage = false;
-
-          // Deliver buffered event chunks in order
-          bufferedEventChunks.sort((a, b) =>
-            a.chunkId.localeCompare(b.chunkId)
-          );
-
-          for (const chunk of bufferedEventChunks) {
-            if (chunk.eof) {
-              closeController();
-              return;
-            }
-            const data = toUint8Array(chunk.data);
-            if (data.byteLength > 0) {
-              controller.enqueue(Uint8Array.from(data));
-            }
-          }
-
-          // Check if we already received EOF while loading
-          const lastChunk = existingChunks[existingChunks.length - 1];
-          if (closeRequested || lastChunk?.eof) {
-            closeController();
+          } catch (error) {
+            finish();
+            throw error;
           }
         },
 
         cancel() {
-          // Remove only this reader's listeners: other readers of the same
-          // stream share the emitter.
-          cleanupReader?.();
+          finish();
         },
       });
     },
