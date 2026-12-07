@@ -337,6 +337,27 @@ export function streamerTests(options: StreamerTestOptions) {
         );
       }, 10_000);
 
+      test('a reader receives every chunk from concurrent writers on both instances', async () => {
+        const encoder = new TextEncoder();
+        for (let round = 0; round < 10; round++) {
+          const id = `${Date.now()}-peer-concurrent-${round}`;
+          const streamName = `test-stream-peer-concurrent-${id}`;
+          const runId = `wrun_test-${id}`;
+          const sent = Array.from({ length: 50 }, (_, i) => `[${i}]`);
+
+          const readPromise = readAllChunks(await streamer.streams.get(runId, streamName));
+          await Promise.all(
+            sent.map((text, i) =>
+              (i % 2 ? writer : streamer).streams.write(runId, streamName, encoder.encode(text))
+            )
+          );
+          await writer.streams.close(runId, streamName);
+
+          const received = (await readPromise).map((chunk) => new TextDecoder().decode(chunk));
+          expect(received.sort()).toEqual([...sent].sort());
+        }
+      }, 30_000);
+
       test('a reader that starts past the written chunks still ends at the close', async () => {
         const id = `${Date.now()}-peer-start`;
         const streamName = `test-stream-peer-start-${id}`;
