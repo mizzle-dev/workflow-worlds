@@ -16,6 +16,13 @@ export interface StreamerTestOptions {
    * Factory function to create a streamer instance.
    */
   createStreamer: () => Promise<{ streamer: Streamer; cleanup?: () => Promise<void> }>;
+
+  /**
+   * Creates a second streamer over the same storage, as another process
+   * would open it. The cross-instance tests skip when it is absent, which
+   * suits a World whose storage lives in one process's memory.
+   */
+  createSecondStreamer?: () => Promise<{ streamer: Streamer; cleanup?: () => Promise<void> }>;
 }
 
 /**
@@ -294,6 +301,52 @@ export function streamerTests(options: StreamerTestOptions) {
         expect(new TextDecoder().decode(new Uint8Array(chunks.flatMap((c) => Array.from(c))))).toBe(
           'still delivered'
         );
+      }, 10_000);
+    });
+
+    describe.skipIf(!options.createSecondStreamer)('readers on another instance', () => {
+      let writer: Streamer;
+      let writerCleanup: (() => Promise<void>) | undefined;
+
+      beforeAll(async () => {
+        const result = await options.createSecondStreamer!();
+        writer = result.streamer;
+        writerCleanup = result.cleanup;
+      });
+
+      afterAll(async () => {
+        await writerCleanup?.();
+      });
+
+      test('a reader receives chunks and the close written after it opened', async () => {
+        const id = `${Date.now()}-peer`;
+        const streamName = `test-stream-peer-${id}`;
+        const runId = `wrun_test-${id}`;
+        const encoder = new TextEncoder();
+
+        await writer.streams.write(runId, streamName, encoder.encode('before '));
+        const readPromise = readAllChunks(await streamer.streams.get(runId, streamName));
+
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await writer.streams.write(runId, streamName, encoder.encode('after'));
+        await writer.streams.close(runId, streamName);
+
+        const chunks = await readPromise;
+        expect(new TextDecoder().decode(new Uint8Array(chunks.flatMap((c) => Array.from(c))))).toBe(
+          'before after'
+        );
+      }, 10_000);
+
+      test('a reader that starts past the written chunks still ends at the close', async () => {
+        const id = `${Date.now()}-peer-start`;
+        const streamName = `test-stream-peer-start-${id}`;
+        const runId = `wrun_test-${id}`;
+
+        await writer.streams.write(runId, streamName, new TextEncoder().encode('only'));
+        const readPromise = readAllChunks(await streamer.streams.get(runId, streamName, 5));
+        await writer.streams.close(runId, streamName);
+
+        expect(await readPromise).toEqual([]);
       }, 10_000);
     });
   });
