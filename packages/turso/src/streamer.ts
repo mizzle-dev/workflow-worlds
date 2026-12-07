@@ -103,7 +103,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     const written = chunks.map((data) => ({ chunkId: `chnk_${generateUlid()}`, data }));
     // A chunk for a run whose data was purged is dropped: the guard and the
     // purge's `expired_at` commit in SQLite's single writer, so a chunk is
-    // either refused here or written before the purge deletes it.
+    // either refused here or written before the purge empties it.
     const results = await client.batch(
       written.map(({ chunkId, data }) => ({
         sql: `INSERT INTO stream_chunks (chunk_id, stream_name, data, is_eof, created_at)

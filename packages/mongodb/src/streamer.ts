@@ -207,10 +207,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
   }
 
   /**
-   * Deletes what a write stored for a run whose data was purged: a step still
+   * Empties what a write stored for a run whose data was purged: a step still
    * running when its run ended must not leave data. The purge stamps the
-   * run's `expiredAt` before it deletes chunks, so either it deletes these or
-   * this check sees the stamp.
+   * run's `expiredAt` before its last pass over the streams, so either that
+   * pass empties these or this check sees the stamp.
    */
   async function dropIfPurged(runId: string, name: string): Promise<void> {
     if (await runsCollection.findOne({ runId, expiredAt: { $exists: true } }, { projection: { _id: 1 } })) {
