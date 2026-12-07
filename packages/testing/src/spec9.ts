@@ -508,6 +508,27 @@ export function spec9EventRulesTests(options: Spec9StorageTestOptions) {
       const page = await storage.events.list({ runId });
       expect(page.snapshot).toEqual({ seq: 3, seqInBand: IN_BAND_SEQ_AT_RUN_CREATION });
     });
+
+    test("the run's spec version picks the rules, not the event's stamp", async () => {
+      const runId = await createSpecRun(storage, SPEC9, 'spec9-run-decides');
+      const stepCreated = {
+        eventType: 'step_created' as const,
+        correlationId: `step_stamped_8_${Date.now()}`,
+        specVersion: SPEC8,
+        eventData: { stepName: 'stamped', input: new Uint8Array([1]) },
+      };
+
+      await storage.events.create(runId, stepCreated, {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+      });
+      const duplicate = await storage.events.create(runId, stepCreated, {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1,
+      });
+      expect(duplicate.allocated).toBe(1);
+    });
+
   });
 }
 

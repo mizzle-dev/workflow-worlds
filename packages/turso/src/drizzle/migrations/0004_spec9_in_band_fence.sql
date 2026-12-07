@@ -5,7 +5,7 @@ CREATE TABLE `workflow_fence_tripwire` (
 --> statement-breakpoint
 DROP INDEX `idx_events_entity_creation`;--> statement-breakpoint
 ALTER TABLE `workflow_events` ADD `seq_in_band` integer;--> statement-breakpoint
-CREATE UNIQUE INDEX `idx_events_entity_creation` ON `workflow_events` (`run_id`,`correlation_id`,`type`) WHERE ("workflow_events"."type" = 'hook_created' AND "workflow_events"."spec_version" IS NOT NULL) OR ("workflow_events"."type" IN ('step_created', 'wait_created', 'wait_completed') AND "workflow_events"."spec_version" IS NOT NULL AND "workflow_events"."spec_version" < 9);--> statement-breakpoint
+CREATE UNIQUE INDEX `idx_events_entity_creation` ON `workflow_events` (`run_id`,`correlation_id`,`type`) WHERE "workflow_events"."type" = 'hook_created' AND "workflow_events"."spec_version" IS NOT NULL;--> statement-breakpoint
 ALTER TABLE `queue_messages` ADD `delivery_count` integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE `queue_messages` ADD `handoffs` integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE `queue_messages` ADD `gate_run_id` text;--> statement-breakpoint

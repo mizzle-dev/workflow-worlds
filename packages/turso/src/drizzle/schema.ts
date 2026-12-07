@@ -149,10 +149,14 @@ export const events = sqliteTable(
       table.correlationId,
       table.eventId
     ),
+    // One hook_created per hook ID, also after a disposal deletes the hook's
+    // row. Steps and waits need no index: their own tables refuse a second
+    // creation on a spec <= 8 run, and a spec 9 run may repeat their events.
+    // An index cannot read the run's spec version, only each event's stamp.
     uniqueIndex('idx_events_entity_creation')
       .on(table.runId, table.correlationId, table.eventType)
       .where(
-        sql`(${table.eventType} = 'hook_created' AND ${table.specVersion} IS NOT NULL) OR (${table.eventType} IN ('step_created', 'wait_created', 'wait_completed') AND ${table.specVersion} IS NOT NULL AND ${table.specVersion} < 9)`
+        sql`${table.eventType} = 'hook_created' AND ${table.specVersion} IS NOT NULL`
       ),
   ]
 );

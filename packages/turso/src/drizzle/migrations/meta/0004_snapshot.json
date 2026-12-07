@@ -89,7 +89,7 @@
             "type"
           ],
           "isUnique": true,
-          "where": "(\"workflow_events\".\"type\" = 'hook_created' AND \"workflow_events\".\"spec_version\" IS NOT NULL) OR (\"workflow_events\".\"type\" IN ('step_created', 'wait_created', 'wait_completed') AND \"workflow_events\".\"spec_version\" IS NOT NULL AND \"workflow_events\".\"spec_version\" < 9)"
+          "where": "\"workflow_events\".\"type\" = 'hook_created' AND \"workflow_events\".\"spec_version\" IS NOT NULL"
         }
       },
       "foreignKeys": {},
