@@ -9,6 +9,7 @@ import {
   EntityConflictError,
   InBandSupersededError,
   RunExpiredError,
+  WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
@@ -20,6 +21,7 @@ import {
 import { COMMIT_SCRIPT, commit, type CommitPlan, type Guard, type Op } from '../src/commit.js';
 import { createWorld } from '../src/index.js';
 import { createStorage } from '../src/storage.js';
+import { fromCbor, generateUlid } from '../src/utils.js';
 
 const SPEC9 = SPEC_VERSION_SINGLE_ORCHESTRATOR;
 const SPEC8 = 8;
@@ -35,6 +37,7 @@ interface EncodedPlan {
     prefix: string;
     width: number;
     body: string;
+    band?: boolean;
   }>;
   fence?: { k: string; seqK: string; expected: number };
 }
@@ -230,6 +233,7 @@ function createFakeRedis() {
       runOps(plan.ops);
 
       const reply: Array<number | string> = [1];
+      let band = 0;
       for (const ev of plan.events) {
         const slot = Number(strings.get(ev.seq) ?? '0') + 1;
         strings.set(ev.seq, String(slot));
@@ -254,15 +258,16 @@ function createFakeRedis() {
           }
           cz.set(eventId, slot);
         }
+        if (ev.band !== false) band += 1;
         reply.push(eventId);
       }
 
-      if (plan.fence && plan.events.length > 0) {
+      if (plan.fence && band > 0) {
         if (rawFence === undefined) {
           strings.set(plan.fence.k, '1');
         }
         const cur = Number(strings.get(plan.fence.k) ?? '0');
-        strings.set(plan.fence.k, String(cur + plan.events.length));
+        strings.set(plan.fence.k, String(cur + band));
       }
 
       return reply;
@@ -330,7 +335,7 @@ describe('commit.ts Lua fence and reply parsing', () => {
     const fenceCheckIdx = COMMIT_SCRIPT.indexOf('if plan.fence and plan.fence ~= cjson.null then');
     const guardsLoopIdx = COMMIT_SCRIPT.indexOf('for i, g in ipairs(plan.guards) do');
     const eventsLoopIdx = COMMIT_SCRIPT.indexOf('for _, ev in ipairs(plan.events) do');
-    const fenceIncrIdx = COMMIT_SCRIPT.indexOf('redis.call(\'INCRBY\', plan.fence.k, #plan.events)');
+    const fenceIncrIdx = COMMIT_SCRIPT.indexOf('redis.call(\'INCRBY\', plan.fence.k, band)');
 
     expect(fenceCheckIdx).toBeGreaterThan(-1);
     expect(guardsLoopIdx).toBeGreaterThan(fenceCheckIdx);
@@ -699,6 +704,92 @@ describe('storage.ts spec 9 fence and single-orchestrator rules (simulated Redis
       })
       .catch((e) => e);
     expect(EntityConflictError.is(s8Dup)).toBe(true);
+  });
+
+  test('resilient in-band run_started creates and starts in one commit', async () => {
+    const fake = createFakeRedis();
+    const { storage } = await createStorage({ redis: fake.redis, config: { keyPrefix: 'u' } });
+    const evalMock = fake.redis.eval as unknown as {
+      getMockImplementation():
+        | ((script: string, numKeys: number, arg: string) => Promise<unknown>)
+        | undefined;
+      mockImplementation(
+        fn: (script: string, numKeys: number, arg: string) => Promise<unknown>
+      ): unknown;
+    };
+    const original = evalMock.getMockImplementation()!;
+    // A creation that commits without its start is the old split. Advance the
+    // in-band count before the caller can start, the way a concurrent writer would.
+    evalMock.mockImplementation(async (script, numKeys, arg) => {
+      const result = await original(script, numKeys, arg);
+      let plan: EncodedPlan | undefined;
+      try {
+        plan = JSON.parse(arg) as EncodedPlan;
+      } catch {
+        return result;
+      }
+      const types = (plan.events ?? []).map(
+        (event) => fromCbor<{ eventType?: string }>(event.body)?.eventType
+      );
+      const hash = plan.events?.[0]?.hash;
+      const runId = hash?.startsWith('u:ev:') ? hash.slice('u:ev:'.length) : undefined;
+      if (
+        Array.isArray(result) &&
+        result[0] === 1 &&
+        runId &&
+        types.includes('run_created') &&
+        !types.includes('run_started')
+      ) {
+        const ibKey = `u:ev:ib:${runId}`;
+        const cur = Number(fake.strings.get(ibKey) ?? String(IN_BAND_SEQ_AT_RUN_CREATION));
+        fake.strings.set(ibKey, String(cur + 1));
+      }
+      return result;
+    });
+
+    const start = {
+      eventType: 'run_started' as const,
+      specVersion: SPEC9,
+      eventData: {
+        deploymentId: 'dpl_u',
+        workflowName: 'resilient-atomic',
+        input: new Uint8Array([1]),
+      },
+    };
+
+    const staleId = `wrun_${generateUlid()}`;
+    const staleErr = await storage.events
+      .create(staleId, start, {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1,
+      })
+      .catch((err) => err);
+    expect(InBandSupersededError.is(staleErr)).toBe(true);
+    expect(staleErr.status).toBe(412);
+    expect(fake.hashes.has(`u:runs:${staleId}`)).toBe(false);
+    expect(fake.strings.has(`u:ev:seq:${staleId}`)).toBe(false);
+    const missing = await storage.runs.get(staleId).catch((err) => err);
+    expect(WorkflowRunNotFoundError.is(missing)).toBe(true);
+
+    const runId = `wrun_${generateUlid()}`;
+    const created = await storage.events.create(runId, start, {
+      inBand: true,
+      expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+    });
+    expect(created.allocated).toBe(1);
+    expect(created.run?.status).toBe('running');
+    expect(fake.strings.get(`u:ev:ib:${runId}`)).toBe(String(IN_BAND_SEQ_AT_RUN_CREATION + 1));
+
+    const repeated = await storage.events.create(runId, start, {
+      inBand: true,
+      expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1,
+    });
+    expect(repeated.allocated).toBe(0);
+    expect(repeated.run?.status).toBe('running');
+
+    const listed = await storage.events.list({ runId });
+    expect(listed.data.map((event) => event.eventType)).toEqual(['run_created', 'run_started']);
+    expect(listed.snapshot).toEqual({ seq: 2, seqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1 });
   });
 });
 

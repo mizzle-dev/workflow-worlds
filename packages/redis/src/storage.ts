@@ -892,34 +892,102 @@ export async function createStorage(options: {
     let currentRun = await readRun(runId);
 
     // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
+    // carries what it takes to create the run here. Create and start in one
+    // fenced commit so a 412 cannot leave run_created behind.
     if (data.eventType === 'run_started' && !currentRun && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
         const refusal = resilientStartRefusal(runId, specVersion, fence);
         if (refusal) throw refusal;
-        try {
-          await createRunEvent(
-            runId,
-            {
-              eventType: 'run_created',
-              specVersion,
-              eventData: {
-                deploymentId: startData.deploymentId,
-                workflowName: startData.workflowName,
-                input: startData.input,
-                executionContext: startData.executionContext,
-                attributes: startData.attributes,
-                allowReservedAttributes: startData.allowReservedAttributes,
-                encryptionPublicKey: startData.encryptionPublicKey,
-              },
-            },
-            resolveData
-          );
-        } catch (error) {
-          if (!EntityConflictError.is(error)) throw error;
+        const validationError = validateUlidTimestamp(runId, 'wrun_');
+        if (validationError) {
+          throw new WorkflowWorldError(validationError, { status: 400 });
         }
-        currentRun = await readRun(runId);
+        validateAttributeChanges(
+          Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+          { allowReservedAttributes: startData.allowReservedAttributes === true }
+        );
+        if (requiresNewerWorld(specVersion)) {
+          throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+        }
+        const model = runModel(specVersion);
+        const fence9 = fenceFor(model, fence);
+        const at = eventTime(fence9, params, now);
+        const fenced = isFencedRunModel(model);
+        const createdEventData = {
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes,
+          allowReservedAttributes: startData.allowReservedAttributes,
+          encryptionPublicKey: startData.encryptionPublicKey,
+        };
+        const run = {
+          runId,
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          status: 'running',
+          specVersion,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes ?? {},
+          createdAt: now,
+          updatedAt: at,
+          startedAt: at,
+        } as WorkflowRun;
+        const createdBody = {
+          eventType: 'run_created',
+          eventData: createdEventData,
+          specVersion,
+          createdAt: at,
+        };
+        const startedBody = {
+          eventType: 'run_started',
+          specVersion,
+          createdAt: at,
+        };
+        const fencePlan = fencePlanFor(runId, fence9);
+        const ops: Op[] = [...newRunOps(run)];
+        // Out of band, the script does not touch the count. Seed it the way
+        // run_created does. In band, the script sets a missing count to the
+        // creation value and then advances it for run_started only.
+        if (fenced && !fencePlan) {
+          ops.push({
+            o: 'set',
+            k: keys.eventsInBand(runId),
+            v: String(IN_BAND_SEQ_AT_RUN_CREATION),
+          });
+        }
+        const result = await commit(redis, {
+          guards: [
+            { t: 'absent', k: keys.run(runId) },
+            { t: 'absent', k: keys.eventsSeq(runId) },
+          ],
+          ops,
+          events: [
+            { ...eventAppend(runId, createdBody), band: false },
+            eventAppend(runId, startedBody),
+          ],
+          fence: fencePlan,
+        });
+        if (!result.ok) {
+          if ('superseded' in result) {
+            throw supersededError(runId, fencePlan!.expected, result.superseded);
+          }
+          // The run appeared between the read and this script. Decide again.
+          throw new Retry();
+        }
+        const event = { ...startedBody, runId, eventId: result.eventId! } as Event;
+        const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
+        // Creation is synthesized for the missing run; allocated counts only
+        // the run_started this request appended (matches starter).
+        return {
+          event: filterEvent(event, resolveData),
+          run: filterRun(run, entityRD),
+          allocated: 1,
+          ...(skipped ?? {}),
+        } as EventResult;
       }
     }
 
