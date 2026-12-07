@@ -39,6 +39,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
@@ -70,6 +71,7 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { MongoClient, type ClientSession, type Collection, type Document } from 'mongodb';
+import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 import { generateUlid } from './utils.js';
 
 
@@ -235,7 +237,12 @@ async function migrateEventIndexes(events: Collection<EventDocument>): Promise<v
   }
 }
 
-export async function createStorage(config: MongoStorageConfig = {}): Promise<{
+export interface StorageOptions {
+  /** Deletes a purged run's stream chunks, which live in the streamer. */
+  purgeRunStreams?: (runId: string) => Promise<void>;
+}
+
+export async function createStorage(config: MongoStorageConfig & StorageOptions = {}): Promise<{
   storage: Storage;
   client: MongoClient;
   close: () => Promise<void>;
@@ -307,6 +314,87 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
   async function getRunById(runId: string): Promise<WorkflowRun | null> {
     const run = await runsCollection.findOne({ runId });
     return run ? (cleanMongoDoc(run) as WorkflowRun) : null;
+  }
+
+  /**
+   * Deletes a finished run's user data when it asked for zero retention (see
+   * retention.ts), in one transaction where the deployment allows. Idempotent,
+   * so it also runs after a step write lands on an ended run, and after a
+   * redelivered terminal event, which covers a crash before the first purge.
+   */
+  async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+    const purged = await atomically(async (session) => {
+      const doc = await runsCollection.findOne({ runId }, { session });
+      const current = doc ? (cleanMongoDoc(doc) as WorkflowRun) : null;
+      if (!current || !purgesOnFinish(current)) return undefined;
+      const { run, stub } = purgedRun(current, new Date());
+      await runsCollection.updateOne(
+        { runId },
+        {
+          $set: stripUndefined<Record<string, unknown>>({
+            input: run.input,
+            output: run.output,
+            error: run.error,
+            startHook: run.startHook,
+            expiredAt: run.expiredAt,
+          }),
+          $unset: { dynamicWorkflowCode: '' },
+        },
+        { session }
+      );
+      const steps = await stepsCollection.find({ runId }, { session }).toArray();
+      if (steps.length > 0) {
+        await stepsCollection.bulkWrite(
+          steps.map((step) => {
+            const { input, output, error } = purgedStep(cleanMongoDoc(step) as Step, stub);
+            return {
+              updateOne: {
+                filter: { _id: step._id },
+                update: { $set: stripUndefined({ input, output, error }) },
+              },
+            };
+          }),
+          { session }
+        );
+      }
+      const events = await eventsCollection.find({ runId }, { session }).toArray();
+      const eventUpdates = events
+        .filter((event) => event.eventData && typeof event.eventData === 'object')
+        .map((event) => ({
+          updateOne: {
+            filter: { _id: event._id },
+            update: {
+              $set: {
+                eventData: stripUndefined(
+                  purgedEventData(
+                    event.eventType,
+                    cleanMongoDoc(event.eventData as Record<string, unknown>, false),
+                    stub
+                  )
+                ),
+              },
+            },
+          },
+        }));
+      if (eventUpdates.length > 0) await eventsCollection.bulkWrite(eventUpdates, { session });
+      const hooks = await hooksCollection.find({ runId }, { session }).toArray();
+      if (hooks.length > 0) {
+        await hooksCollection.bulkWrite(
+          hooks.map((hook) => ({
+            updateOne: {
+              filter: { _id: hook._id },
+              update: {
+                $set: stripUndefined({ metadata: purgedHook(cleanMongoDoc(hook) as Hook, stub).metadata }),
+              },
+            },
+          })),
+          { session }
+        );
+      }
+      return run;
+    });
+    if (purged) await config.purgeRunStreams?.(runId);
+    return purged;
   }
 
   async function getStepById(runId: string, stepId: string): Promise<Step | null> {
@@ -679,9 +767,12 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     // Terminal run guards
     // =========================================================================
     if (runIsTerminal) {
+      const purged = isTerminalRunEventType(data.eventType)
+        ? await purgeRunIfRequested(runId)
+        : undefined;
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
         const event = await appendEvent(runId, body);
-        return finish(event, { run: filterRun(currentRun, entityRD) });
+        return finish(event, { run: filterRun(purged ?? currentRun, entityRD) });
       }
       if (data.eventType === 'run_started') {
         throw new RunExpiredError(
@@ -802,7 +893,8 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
             `Cannot transition run from terminal state "${latest.status}"`
           );
         }
-        return finish(events[0], { run: filterRun(run, entityRD) });
+        const purged = await purgeRunIfRequested(runId);
+        return finish(events[0], { run: filterRun(purged ?? run, entityRD) });
       }
 
       case 'attr_set': {
@@ -1081,6 +1173,15 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
             }
           }
           return stepNotUpdated(stepId);
+        }
+        // A step still running when its run ended may settle afterwards. The
+        // purge re-reads the run, so a run that ended after `currentRun` was
+        // read is caught too.
+        if (
+          (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) &&
+          (await purgeRunIfRequested(runId))
+        ) {
+          return finish(events[0], { step: filterStep((await getStepById(runId, stepId))!, entityRD) });
         }
         return finish(events[0], { step: filterStep(step, entityRD) });
       }

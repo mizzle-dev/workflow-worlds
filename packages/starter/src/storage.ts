@@ -64,6 +64,7 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 
 // Monotonic ULID factory ensures IDs are always increasing
 const generateUlid = monotonicFactory();
@@ -153,7 +154,12 @@ function page<T>(
  *
  * TODO: Replace the in-memory Maps with your database client.
  */
-export function createStorage(): Storage {
+export interface StorageOptions {
+  /** Deletes a purged run's stream chunks, which live in the streamer. */
+  purgeRunStreams?: (runId: string) => Promise<void>;
+}
+
+export function createStorage(options: StorageOptions = {}): Storage {
   const store: Store = {
     runs: new Map(),
     steps: new Map(),
@@ -211,6 +217,30 @@ export function createStorage(): Storage {
     for (const [key, wait] of store.waits.entries()) {
       if (wait.runId === runId) store.waits.delete(key);
     }
+  }
+
+  /**
+   * Deletes a finished run's user data when it asked for zero retention (see
+   * retention.ts). Idempotent, so it also runs after a step write lands on
+   * an ended run, which purges what that write stored.
+   */
+  async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+    const current = store.runs.get(runId);
+    if (!current || !purgesOnFinish(current)) return undefined;
+    const { run, stub } = purgedRun(current, new Date());
+    store.runs.set(runId, run);
+    for (const [key, step] of store.steps) {
+      if (step.runId === runId) store.steps.set(key, purgedStep(step, stub));
+    }
+    for (const event of store.events.get(runId) ?? []) {
+      const withData = event as Event & { eventData?: Record<string, unknown> };
+      withData.eventData = purgedEventData(event.eventType, withData.eventData, stub);
+    }
+    for (const [hookId, hook] of store.hooks) {
+      if (hook.runId === runId) store.hooks.set(hookId, purgedHook(hook, stub));
+    }
+    await options.purgeRunStreams?.(runId);
+    return run;
   }
 
   /**
@@ -446,7 +476,9 @@ export function createStorage(): Storage {
         store.runs.set(runId, run);
         // A run that ended releases its hook tokens and its waits.
         dropRunHooksAndWaits(runId);
-        return finish(append(runId, body), { run: filterRun(run, entityRD) });
+        const event = append(runId, body);
+        const purged = await purgeRunIfRequested(runId);
+        return finish(event, { run: filterRun(purged ?? run, entityRD) });
       }
 
       case 'attr_set': {
@@ -610,7 +642,12 @@ export function createStorage(): Storage {
           });
         }
         store.steps.set(key, step);
-        return finish(append(runId, body), { step: filterStep(step, entityRD) });
+        const event = append(runId, body);
+        // A step still running when its run ended may settle afterwards.
+        if (runIsTerminal && (await purgeRunIfRequested(runId))) {
+          return finish(event, { step: filterStep(store.steps.get(key)!, entityRD) });
+        }
+        return finish(event, { step: filterStep(step, entityRD) });
       }
 
       // =======================================================================

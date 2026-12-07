@@ -104,3 +104,11 @@ export async function createStreamer() {
   const streamer = mod.createStreamer({ client });
   return { streamer };
 }
+
+/** The World itself, so the purge reaches the streamer the way it does in production. */
+export async function createRetentionWorld() {
+  const mod = await import(join(__dirname, '..', 'dist', 'index.js'));
+  await getExtendedClient();
+  const world = mod.createWorld({ databaseUrl: `file:${extendedTestDbPath}` });
+  return { world, cleanup: () => world.close() };
+}

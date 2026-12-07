@@ -308,6 +308,10 @@ The implementation throws the Workflow 5 error classes from `@workflow/errors`, 
 
 7. **SQLite Concurrency**: WAL (Write-Ahead Logging) mode is enabled automatically for better concurrent access. A 5-second busy timeout is configured to handle lock contention gracefully
 
+## Upgrade Notes (run retention)
+
+- Run `pnpm exec workflow-turso-setup` before you start this version. It applies migration `0004`, which adds the runs' `expired_at` column. Without it, a run started with `experimental_retention: 0` fails its purge with `no such column: expired_at` when it finishes. Other runs are unaffected.
+
 ## Upgrade Notes (0.3.0, Workflow 5)
 
 - Run `pnpm exec workflow-turso-setup` before you start 0.3.0. It applies migration `0003`. The World does not migrate on startup, and without `0003` every event write fails with `no such column: spec_version`.

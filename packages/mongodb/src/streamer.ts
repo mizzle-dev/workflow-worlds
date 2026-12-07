@@ -77,6 +77,7 @@ export interface StreamerConfig {
  */
 export async function createStreamer(config: StreamerConfig = {}): Promise<{
   streamer: Streamer;
+  purgeRunStreams: (runId: string) => Promise<void>;
   client: MongoClient;
   close: () => Promise<void>;
 }> {
@@ -403,8 +404,27 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     },
   };
 
+  /**
+   * Drops a purged run's chunks and leaves each stream closed, so it reads as
+   * empty and done rather than as one still being written.
+   */
+  async function purgeRunStreams(runId: string): Promise<void> {
+    for (const name of await streams.list(runId)) {
+      await chunksCollection.deleteMany({ streamName: name });
+      await chunksCollection.insertOne({
+        chunkId: `chnk_${generateUlid()}`,
+        streamName: name,
+        data: new Uint8Array(0),
+        eof: true,
+        createdAt: new Date(),
+      });
+      emitter.emit(`close:${name}`);
+    }
+  }
+
   return {
     streamer: { streams },
+    purgeRunStreams,
     client,
     close: async () => {
       if (changeStream) {

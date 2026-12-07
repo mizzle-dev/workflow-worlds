@@ -39,7 +39,11 @@ export interface StreamerConfig {
 export async function createStreamer(options: {
   redis: Redis;
   config?: StreamerConfig;
-}): Promise<{ streamer: Streamer; close: () => Promise<void> }> {
+}): Promise<{
+  streamer: Streamer;
+  purgeRunStreams: (runId: string) => Promise<void>;
+  close: () => Promise<void>;
+}> {
   const { redis, config = {} } = options;
   const prefix = config.keyPrefix ?? 'workflow';
   const streamMaxLen = config.streamMaxLen ?? 10000;
@@ -446,6 +450,25 @@ export async function createStreamer(options: {
   };
 
   /**
+   * Drops a purged run's chunks and leaves each stream closed, so it reads as
+   * empty and done rather than as one still being written.
+   */
+  async function purgeRunStreams(runId: string): Promise<void> {
+    const names = await redis.smembers(keys.runStreams(runId));
+    if (names.length === 0) return;
+    const multi = redis.multi();
+    for (const name of names) {
+      const chunkId = `chnk_${generateUlid()}`;
+      multi
+        .del(keys.stream(name))
+        .xadd(keys.stream(name), '*', 'chunkId', chunkId, 'data', '', 'eof', 'true')
+        .set(keys.closed(name), '1')
+        .publish(keys.channel(name), JSON.stringify({ type: 'close', chunkId }));
+    }
+    await multi.exec();
+  }
+
+  /**
    * Closes the subscriber connection.
    * Should be called when the streamer is no longer needed.
    */
@@ -453,5 +476,5 @@ export async function createStreamer(options: {
     await subscriber.quit();
   }
 
-  return { streamer: { streams }, close };
+  return { streamer: { streams }, purgeRunStreams, close };
 }

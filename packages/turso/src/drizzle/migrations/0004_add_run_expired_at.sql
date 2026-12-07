@@ -1,0 +1,1 @@
+ALTER TABLE `workflow_runs` ADD `expired_at` text;

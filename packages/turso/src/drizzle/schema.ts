@@ -74,6 +74,7 @@ export const runs = sqliteTable(
     // Timestamps as TEXT (ISO strings) - SQLite doesn't have native timestamp
     startedAt: text('started_at'),
     completedAt: text('completed_at'),
+    expiredAt: text('expired_at'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },

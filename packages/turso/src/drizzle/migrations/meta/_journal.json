@@ -29,6 +29,13 @@
       "when": 1792018111923,
       "tag": "0003_v5_slot_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796620582448,
+      "tag": "0004_add_run_expired_at",
+      "breakpoints": true
     }
   ]
 }

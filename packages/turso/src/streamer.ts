@@ -69,7 +69,9 @@ function rowToChunk(row: Row): StreamChunk {
 /**
  * Creates the Streamer implementation using Turso/libSQL.
  */
-export function createStreamer(config: StreamerConfig): Streamer {
+export function createStreamer(config: StreamerConfig): Streamer & {
+  purgeRunStreams(runId: string): Promise<void>;
+} {
   const { client } = config;
 
   // Wakes this process's readers when it appends to a stream. Readers poll
@@ -287,5 +289,27 @@ export function createStreamer(config: StreamerConfig): Streamer {
     },
   };
 
-  return { streams };
+  /**
+   * Drops a purged run's chunks and leaves each stream closed, so it reads as
+   * empty and done rather than as one still being written.
+   */
+  async function purgeRunStreams(runId: string): Promise<void> {
+    const names = await streams.list(runId);
+    if (names.length === 0) return;
+    const nowStr = new Date().toISOString();
+    await client.batch(
+      names.flatMap((name) => [
+        { sql: 'DELETE FROM stream_chunks WHERE stream_name = ?', args: [name] },
+        {
+          sql: `INSERT INTO stream_chunks (chunk_id, stream_name, data, is_eof, created_at)
+                VALUES (?, ?, NULL, 1, ?)`,
+          args: [`chnk_${generateUlid()}`, name, nowStr],
+        },
+      ]),
+      'write'
+    );
+    for (const name of names) emitter.emit(`close:${name}`);
+  }
+
+  return { streams, purgeRunStreams };
 }

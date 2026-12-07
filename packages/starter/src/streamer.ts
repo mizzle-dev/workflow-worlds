@@ -41,7 +41,9 @@ export interface StreamerConfig {
  *
  * TODO: Replace the in-memory storage with your streaming backend.
  */
-export function createStreamer(_config: StreamerConfig = {}): Streamer {
+export function createStreamer(_config: StreamerConfig = {}): Streamer & {
+  purgeRunStreams(runId: string): Promise<void>;
+} {
   // In-memory storage for stream chunks
   // TODO: Replace with your database/storage
   const streams = new Map<string, StreamChunk[]>();
@@ -325,5 +327,16 @@ export function createStreamer(_config: StreamerConfig = {}): Streamer {
     },
   };
 
-  return { streams: api };
+  /**
+   * Drops a purged run's chunks and leaves each stream closed, so it reads as
+   * empty and done rather than as one still being written.
+   */
+  async function purgeRunStreams(runId: string): Promise<void> {
+    for (const name of streamNamesByRun.get(runId) ?? []) {
+      streams.set(name, [{ chunkId: `chnk_${generateUlid()}`, data: new Uint8Array(0), eof: true }]);
+      emitter.emit(`close:${name}`);
+    }
+  }
+
+  return { streams: api, purgeRunStreams };
 }

@@ -92,6 +92,10 @@ Events MUST be returned in ascending order (oldest first, by position) for deter
 
 Delete all hooks and waits when a run reaches a terminal status ('completed', 'failed', 'cancelled').
 
+### Run Retention
+
+A run started with `experimental_retention: 0` carries the attribute `$retention: '0'`. When it reaches a terminal status, purge its user data. Read the preference with `readRunRetention` from `@workflow/world`, which every World shares; any value but `'0'` keeps the data. Replace each payload of the run, its steps, its events and its hooks with the stub `{ expiredAt }`, delete its stream chunks, and set the run's `expiredAt` to the purge time. Keep status, timestamps, `errorCode`, attributes and the event log. The purge is idempotent, so run it again when a step settles on a run that already ended. See `packages/starter/src/retention.ts`.
+
 ### Error Handling
 
 Throw the v5 error classes from `@workflow/errors`. The runtime tells them apart with each class's `.is()` check, which matches the error's `name`, so a plain `Error` matches none of them. `WorkflowAPIError` no longer exists.
@@ -217,6 +221,6 @@ export const debug = createDebugLogger('{your-world}-world');
 
 `createTestSuite()` from `@workflow/world-testing` runs 11 end-to-end suites: `addition`, `eventIds`, `idempotency`, `inBandFence`, `hooks`, `nullByte`, `queueAuth`, `errors`, `inlineExecution`, `lineage` and `resolveData`. The `inBandFence` and `queueAuth` tests skip unless the World declares those capabilities. None of the Worlds here declares them.
 
-`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests` and `streamerTests`. See `packages/starter/test/` for how each is wired.
+`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests`, `streamerTests` and `retentionTests`. See `packages/starter/test/` for how each is wired.
 
 Every test that is not skipped must pass before an implementation is complete.
