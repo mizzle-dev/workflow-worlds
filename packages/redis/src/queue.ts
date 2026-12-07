@@ -77,6 +77,20 @@ return 0
 `;
 
 /**
+ * Record a handoff only when this delivery still owns the message. Doing the
+ * INCR before BullMQ accepts `moveToDelayed` let a stale delivery bump
+ * handoffs after a newer delivery had already taken ownership.
+ */
+export const INCR_HANDOFF_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  local n = redis.call('INCR', KEYS[2])
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+  return n
+end
+return 0
+`;
+
+/**
  * A job carries its message pre-encoded: BullMQ stores job data as plain
  * JSON, which would turn a step dispatch's `Uint8Array` input into an object
  * of numbered keys.
@@ -324,8 +338,17 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
-          await client.incr(hoKey);
-          await client.expire(hoKey, COUNT_TTL_SECONDS);
+          // Owner-gated: a stale delivery must not bump handoffs after a
+          // newer delivery claimed the message. moveToDelayed still runs so
+          // BullMQ can reject a lost lock; a no-op handoff incr is fine then.
+          await client.eval(
+            INCR_HANDOFF_IF_OWNER_SCRIPT,
+            2,
+            ownKey,
+            hoKey,
+            deliveryToken,
+            String(COUNT_TTL_SECONDS)
+          );
           await releaseGate();
           await job.moveToDelayed(Date.now(), token);
           throw new DelayedError();
