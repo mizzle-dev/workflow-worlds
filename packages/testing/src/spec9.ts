@@ -529,6 +529,43 @@ export function spec9EventRulesTests(options: Spec9StorageTestOptions) {
       expect(duplicate.allocated).toBe(1);
     });
 
+    test('spec 9 refuses a step_started whose attempt is not a positive integer, and writes nothing', async () => {
+      const runId = await createSpecRun(storage, SPEC9, 'spec9-step-attempt');
+      const stepId = `step_attempt_${Date.now()}`;
+      const startWith = (attempt: number) => ({
+        eventType: 'step_started' as const,
+        correlationId: stepId,
+        specVersion: SPEC9,
+        eventData: { stepName: 'attempt', input: new Uint8Array([1]), inline: true, attempt },
+      });
+
+      for (const attempt of [1.5, 0, -1, Number.NaN]) {
+        const error = await storage.events
+          .create(runId, startWith(attempt), {
+            inBand: true,
+            expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+          })
+          .catch((err) => err);
+        expect(WorkflowWorldError.is(error), `attempt ${attempt}`).toBe(true);
+        expect(error.status).toBe(400);
+      }
+      expect((await listAll(storage, runId)).map((event) => event.eventType)).toEqual([
+        'run_created',
+      ]);
+
+      // Nothing was consumed: the same count still takes a valid start.
+      const started = await storage.events.create(runId, startWith(1), {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+      });
+      expect(started.allocated).toBe(1);
+      const restarted = await storage.events.create(runId, startWith(2), {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1,
+      });
+      expect(restarted.allocated).toBe(1);
+      expect((await storage.steps.get(runId, stepId)).attempt).toBe(2);
+    });
   });
 }
 

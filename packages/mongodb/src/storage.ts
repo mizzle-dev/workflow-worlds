@@ -82,6 +82,7 @@ import {
   runModel,
   SPEC9_NEEDS_LIVE_RUN,
   spec9AppendRefusal,
+  stepStartAttempt,
   supersededError,
   type Fence,
 } from './spec9.js';
@@ -728,11 +729,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           );
           const ed = (data.eventData ?? {}) as Record<string, unknown>;
           const attempt =
-            typeof ed.attempt === 'number'
-              ? ed.attempt
-              : existing
-                ? (existing.attempt ?? 0) + 1
-                : 1;
+            stepStartAttempt(data) ?? (existing ? (existing.attempt ?? 0) + 1 : 1);
           if (!existing) {
             await stepsCollection.updateOne(
               { runId, stepId: correlationId },

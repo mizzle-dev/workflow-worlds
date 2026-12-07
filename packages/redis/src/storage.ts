@@ -76,6 +76,7 @@ import {
   runModel,
   SPEC9_NEEDS_LIVE_RUN,
   spec9AppendRefusal,
+  stepStartAttempt,
   supersededError,
   type Fence,
 } from './spec9.js';
@@ -505,7 +506,7 @@ export async function createStorage(options: {
       case 'step_started': {
         const stepKey = keys.step(runId, correlationId);
         const ed = (data.eventData ?? {}) as Record<string, unknown>;
-        const explicitAttempt = typeof ed.attempt === 'number' ? ed.attempt : undefined;
+        const explicitAttempt = stepStartAttempt(data);
         const stepName = typeof ed.stepName === 'string' ? ed.stepName : '';
         const inlineStep: Step = {
           runId,

@@ -73,6 +73,7 @@ import {
   runModel,
   SPEC9_NEEDS_LIVE_RUN,
   spec9AppendRefusal,
+  stepStartAttempt,
   supersededError,
   type Fence,
 } from './spec9.js';
@@ -554,7 +555,7 @@ export function createStorage(config: StorageConfig): Storage {
       case 'step_started': {
         const ed = (data.eventData ?? {}) as Record<string, unknown>;
         const stepName = typeof ed.stepName === 'string' ? ed.stepName : '';
-        const explicitAttempt = typeof ed.attempt === 'number' ? ed.attempt : null;
+        const explicitAttempt = stepStartAttempt(data) ?? null;
         statements.push({
           sql: `INSERT INTO workflow_steps (id, run_id, step_id, step_name, status, input, attempt, started_at, spec_version, created_at, updated_at)
                 SELECT ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?

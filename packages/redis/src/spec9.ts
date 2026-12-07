@@ -172,6 +172,22 @@ export function isStepOrWaitEvent(eventType: string): eventType is StepOrWaitEve
 }
 
 /**
+ * The attempt a spec 9 `step_started` records, or `undefined` when it names
+ * none and the World counts one more. An attempt that is not a positive
+ * integer is a 400, refused before anything is written.
+ */
+export function stepStartAttempt(data: AnyEventRequest): number | undefined {
+  const attempt = (data as { eventData?: { attempt?: unknown } }).eventData?.attempt;
+  if (attempt === undefined) return undefined;
+  if (typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1) {
+    throw new WorkflowWorldError('step_started attempt must be a positive integer', {
+      status: 400,
+    });
+  }
+  return attempt;
+}
+
+/**
  * Appends that schedule more work. A terminal run refuses them; the outcomes
  * (`step_completed`, `step_failed`, `wait_completed`) are still accepted.
  * A backend whose commit is not one step must also guard on the run being

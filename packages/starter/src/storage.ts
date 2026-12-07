@@ -75,6 +75,7 @@ import {
   resilientStartRefusal,
   runModel,
   spec9AppendRefusal,
+  stepStartAttempt,
   supersededError,
   type Fence,
 } from './spec9.js';
@@ -346,12 +347,7 @@ export function createStorage(): Storage {
         const key = entityKey(runId, correlationId);
         const existing = store.steps.get(key);
         const ed = (data.eventData ?? {}) as Record<string, unknown>;
-        const attempt =
-          typeof ed.attempt === 'number'
-            ? ed.attempt
-            : existing
-              ? existing.attempt + 1
-              : 1;
+        const attempt = stepStartAttempt(data) ?? (existing ? existing.attempt + 1 : 1);
         if (!existing) {
           store.steps.set(key, {
             runId,
