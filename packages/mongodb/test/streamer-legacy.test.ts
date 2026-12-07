@@ -51,6 +51,17 @@ describe('streams written by 0.3.0, whose chunks have no position', () => {
     expect(await readPromise).toBe('old;late;');
   }, 10_000);
 
+  test('a 0.3.0 close keeps the positioned chunks written before it', async () => {
+    const streamName = `test-stream-legacy-close-${Date.now()}`;
+    const runId = 'wrun_test-legacy-close';
+    const readPromise = readText(await streamer.streams.get(runId, streamName));
+    await streamer.streams.write(runId, streamName, encoder.encode('new;'));
+    await insertLegacyChunk(streamName, '', true);
+
+    expect(await readPromise).toBe('new;');
+    expect(await streamer.streams.getInfo(runId, streamName)).toEqual({ tailIndex: 0, done: true });
+  }, 10_000);
+
   test('a stream mixing both kinds reads unpositioned chunks first', async () => {
     const streamName = `test-stream-mixed-${Date.now()}`;
     await insertLegacyChunk(streamName, 'old;');
