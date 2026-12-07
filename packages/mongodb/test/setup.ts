@@ -20,22 +20,33 @@ let container: Awaited<ReturnType<typeof MongoDBContainer.prototype.start>> | nu
 let mongoClient: MongoClient | undefined;
 let startedLocalContainer = false;
 
-beforeAll(async () => {
-  // Skip testcontainers if env var is already set (e.g., GitHub Actions services)
-  if (process.env.WORKFLOW_MONGODB_URI) {
-    console.log('Using existing MongoDB:', process.env.WORKFLOW_MONGODB_URI);
-    return;
-  }
+let started: Promise<void> | undefined;
 
-  console.log('Starting MongoDB container...');
-  container = await new MongoDBContainer('mongo:7').start();
-  startedLocalContainer = true;
+/**
+ * Sets WORKFLOW_MONGODB_URI, starting a container unless it is already set
+ * (e.g., by CI). A test file that needs the server while vitest collects its
+ * tests awaits this at the top level.
+ */
+export function ensureMongo(): Promise<void> {
+  started ??= (async () => {
+    if (process.env.WORKFLOW_MONGODB_URI) {
+      console.log('Using existing MongoDB:', process.env.WORKFLOW_MONGODB_URI);
+      return;
+    }
 
-  const connectionString = container.getConnectionString() + '?directConnection=true';
-  console.log('MongoDB container started:', connectionString);
+    console.log('Starting MongoDB container...');
+    container = await new MongoDBContainer('mongo:7').start();
+    startedLocalContainer = true;
 
-  process.env.WORKFLOW_MONGODB_URI = connectionString;
-}, 120_000);
+    const connectionString = container.getConnectionString() + '?directConnection=true';
+    console.log('MongoDB container started:', connectionString);
+
+    process.env.WORKFLOW_MONGODB_URI = connectionString;
+  })();
+  return started;
+}
+
+beforeAll(ensureMongo, 120_000);
 
 afterAll(async () => {
   if (mongoClient) {
@@ -53,7 +64,10 @@ afterAll(async () => {
     delete process.env.WORKFLOW_MONGODB_URI;
     startedLocalContainer = false;
   }
+  started = undefined;
 });
+
+export const databaseName = process.env.WORKFLOW_MONGODB_DATABASE_NAME ?? 'test-extended';
 
 function getMongoClient(): MongoClient {
   if (!mongoClient) {
@@ -71,7 +85,7 @@ export async function createStorage() {
 
   const { storage } = await mod.createStorage({
     client,
-    databaseName: 'test-extended',
+    databaseName,
   });
   return { storage };
 }
@@ -79,7 +93,7 @@ export async function createStorage() {
 export async function setRunSpecVersion(runId: string, specVersion: number) {
   const client = getMongoClient();
   await client.connect();
-  await client.db('test-extended').collection('runs').updateOne({ runId }, { $set: { specVersion } });
+  await client.db(databaseName).collection('runs').updateOne({ runId }, { $set: { specVersion } });
 }
 
 export async function createStreamer() {
@@ -89,7 +103,7 @@ export async function createStreamer() {
 
   const { streamer } = await mod.createStreamer({
     client,
-    databaseName: 'test-extended',
+    databaseName,
     useChangeStreams: false,
   });
   return { streamer };

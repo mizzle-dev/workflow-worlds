@@ -5,7 +5,13 @@
  */
 
 import { globalSingleton } from '@workflow/utils';
-import { mintedSpecVersion, type Storage, type Streamer, type World } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  type Storage,
+  type Streamer,
+  type World,
+  type WorldCapabilities,
+} from '@workflow/world';
 import { MongoClient } from 'mongodb';
 import { createQueue, type QueueConfig } from './queue.js';
 import { createStorage, type MongoStorageConfig } from './storage.js';
@@ -80,6 +86,9 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
   // Override config with resolved values
   const resolvedConfig = { ...config, useChangeStreams };
 
+  // The topology is known only once connected; until then, fail closed.
+  let supportsTransactions = false;
+
   // Track initialization
   let initPromise: Promise<{
     storage: Storage;
@@ -103,6 +112,7 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
           createStreamer({ ...resolvedConfig, client, databaseName }),
         ]);
 
+        supportsTransactions = storageResult.supportsTransactions;
         debug('Initialization complete');
 
         return {
@@ -122,6 +132,21 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
 
   return {
     specVersion: mintedSpecVersion(),
+
+    /**
+     * Force claim needs a replica set or sharded cluster: without a
+     * transaction a delivery to the victim cannot be ordered against the
+     * takeover that disposes its hook. A standalone server still retains
+     * hooks, and there a delivery keeps the receive-versus-terminal
+     * check-then-append window every hook has always had. The runtime reads
+     * this inside a delivery, after storage has initialized.
+     */
+    get capabilities(): WorldCapabilities {
+      return {
+        hookRetention: { active: true },
+        ...(supportsTransactions && { hookForceClaim: true }),
+      };
+    },
 
     // =========================================================================
     // STORAGE
