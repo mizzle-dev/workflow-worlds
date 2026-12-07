@@ -206,6 +206,35 @@ export function retentionTests(options: RetentionTestOptions) {
       }
     });
 
+    test('a reader following an open stream ends when the run is purged', async () => {
+      const runId = await createRun({ [RETENTION_ATTRIBUTE]: RETENTION_ZERO });
+      const streamName = `open_${runId}`;
+      await world.streams.write(runId, streamName, new TextEncoder().encode('first'));
+      await world.streams.write(runId, streamName, new TextEncoder().encode('second'));
+      const reader = (await world.streams.get(runId, streamName)).getReader();
+      let received = '';
+      while (!received.endsWith('second')) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        received += new TextDecoder().decode(value);
+      }
+      expect(received).toBe('firstsecond');
+
+      await event(runId, 'run_failed', undefined, { error: { message: SECRET } });
+
+      const ended = await Promise.race([
+        (async () => {
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) return true;
+          }
+        })(),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), 5_000)),
+      ]);
+      await reader.cancel().catch(() => {});
+      expect(ended).toBe(true);
+    }, 15_000);
+
     test('a failed step keeps its status and loses its error', async () => {
       const runId = await createRun({ [RETENTION_ATTRIBUTE]: RETENTION_ZERO });
       const stepId = `failed_${runId}`;

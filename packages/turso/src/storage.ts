@@ -376,6 +376,10 @@ export function createStorage(config: StorageConfig): Storage {
   async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
     const current = await getRunRow(runId);
     if (!current || !purgesOnFinish(rowToRun(current))) return undefined;
+    // Streams go before the run is stamped, so a crash between the two leaves
+    // a run `purgedOnRead` repairs, and again after, for chunks a step wrote
+    // in between (writes are refused only once the stamp lands).
+    await config.purgeRunStreams?.(runId);
     const lastEventSql = `(SELECT event_id FROM workflow_events WHERE run_id = ? ORDER BY event_id DESC LIMIT 1) IS ?`;
     for (let attempt = 0; attempt < PURGE_MAX_ATTEMPTS; attempt++) {
       const [last, runs, steps, events, hooks] = await client.batch(

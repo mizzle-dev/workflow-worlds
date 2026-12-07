@@ -333,25 +333,17 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
    * redelivered terminal event, which covers a crash before the first purge.
    */
   async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+    const before = await getRunById(runId);
+    if (!before || !purgesOnFinish(before)) return undefined;
+    // Streams go before the run is stamped, so a crash between the two leaves
+    // a run `purgedOnRead` repairs, and again after, for chunks a step wrote
+    // in between (writes are refused only once the stamp lands).
+    await config.purgeRunStreams?.(runId);
     const purged = await atomically(async (session) => {
       const doc = await runsCollection.findOne({ runId }, { session });
       const current = doc ? (cleanMongoDoc(doc) as WorkflowRun) : null;
       if (!current || !purgesOnFinish(current)) return undefined;
       const { run, stub } = purgedRun(current, new Date());
-      await runsCollection.updateOne(
-        { runId },
-        {
-          $set: stripUndefined<Record<string, unknown>>({
-            input: run.input,
-            output: run.output,
-            error: run.error,
-            startHook: run.startHook,
-            expiredAt: run.expiredAt,
-          }),
-          $unset: { dynamicWorkflowCode: '' },
-        },
-        { session }
-      );
       const steps = await stepsCollection.find({ runId }, { session }).toArray();
       if (steps.length > 0) {
         await stepsCollection.bulkWrite(
@@ -401,6 +393,22 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
           { session }
         );
       }
+      // Last, so that on a standalone server a purge cut short leaves the run
+      // unstamped and the next read of it (`purgedOnRead`) finishes the job.
+      await runsCollection.updateOne(
+        { runId },
+        {
+          $set: stripUndefined<Record<string, unknown>>({
+            input: run.input,
+            output: run.output,
+            error: run.error,
+            startHook: run.startHook,
+            expiredAt: run.expiredAt,
+          }),
+          $unset: { dynamicWorkflowCode: '' },
+        },
+        { session }
+      );
       return run;
     });
     if (purged) await config.purgeRunStreams?.(runId);

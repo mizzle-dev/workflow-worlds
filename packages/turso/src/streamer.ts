@@ -297,8 +297,10 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   };
 
   /**
-   * Drops a purged run's chunks and leaves each stream closed, so it reads as
-   * empty and done rather than as one still being written.
+   * Empties a purged run's streams and leaves each one closed. Each data row
+   * becomes an end marker in place rather than being deleted: a reader
+   * resumes after the last rowid it read, and freed rowids are reused, so a
+   * marker written into the gap could sit behind it and never be seen.
    */
   async function purgeRunStreams(runId: string): Promise<void> {
     const names = await streams.list(runId);
@@ -306,7 +308,10 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     const nowStr = new Date().toISOString();
     await client.batch(
       names.flatMap((name) => [
-        { sql: 'DELETE FROM stream_chunks WHERE stream_name = ?', args: [name] },
+        {
+          sql: 'UPDATE stream_chunks SET data = NULL, is_eof = 1 WHERE stream_name = ? AND is_eof = 0',
+          args: [name],
+        },
         {
           sql: `INSERT INTO stream_chunks (chunk_id, stream_name, data, is_eof, created_at)
                 VALUES (?, ?, NULL, 1, ?)`,

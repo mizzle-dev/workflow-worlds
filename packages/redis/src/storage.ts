@@ -325,6 +325,10 @@ export async function createStorage(options: {
     for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
       const current = await readRun(runId);
       if (!current || !purgesOnFinish(current)) return undefined;
+      // Streams go before the run is stamped, so a crash between the two leaves
+      // a run `purgedOnRead` repairs, and again after, for chunks a step wrote
+      // in between (writes are refused only once the stamp lands).
+      if (attempt === 0) await options.purgeRunStreams?.(runId);
       const { run, stub } = purgedRun(current, new Date());
       const [stepIds, eventIds, hookIds] = await Promise.all([
         redis.zrange(keys.stepsIdxRun(runId), 0, -1),

@@ -422,8 +422,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
   };
 
   /**
-   * Drops a purged run's chunks and leaves each stream closed, so it reads as
-   * empty and done rather than as one still being written.
+   * Empties a purged run's streams and leaves each one closed. Each data
+   * chunk becomes an end marker in place rather than being deleted: a reader
+   * waits for the position after the last one it read, so deleting positions
+   * would leave it waiting forever.
    */
   async function purgeRunStreams(runId: string): Promise<void> {
     await purgeStreams(await streams.list(runId));
@@ -431,7 +433,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
 
   async function purgeStreams(names: string[]): Promise<void> {
     for (const name of names) {
-      await chunksCollection.deleteMany({ streamName: name });
+      await chunksCollection.updateMany(
+        { streamName: name, eof: false },
+        { $set: { data: new Uint8Array(0), eof: true } }
+      );
       await appendChunks(name, [{ data: new Uint8Array(0), eof: true }]);
     }
   }
