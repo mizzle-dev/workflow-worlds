@@ -151,16 +151,67 @@ Set the `WORKFLOW_TARGET_WORLD` environment variable to use this World:
 WORKFLOW_TARGET_WORLD=@workflow-worlds/redis pnpm dev
 ```
 
-Or configure programmatically:
+To configure the World in code, pass it to `setWorld()` at startup. [Deploy to a serverless platform](#deploy-to-a-serverless-platform) shows where to call it. On a long-running server, also call `await world.start()` to run the queue workers.
+
+```typescript
+import { setWorld } from 'workflow/runtime';
+import { createWorld } from '@workflow-worlds/redis';
+
+setWorld(
+  createWorld({
+    redisUrl: process.env.REDIS_URL,
+    keyPrefix: 'myapp',
+  })
+);
+```
+
+## Deploy to a serverless platform
+
+On Vercel, Netlify, and other platforms that run your app as functions, do both of these steps.
+
+### Register the World in code
+
+The runtime loads the package named by `WORKFLOW_TARGET_WORLD` with a `require()` that bundlers don't follow. The build leaves `@workflow-worlds/redis` out of the deployed function, and the first workflow call fails with `Cannot find module '@workflow-worlds/redis'`. To include the package, import it at startup and pass the World to `setWorld()`. Keep `WORKFLOW_TARGET_WORLD=@workflow-worlds/redis` set for the build and at run time. If it is unset, the Next.js plugin sets it to `vercel` on Vercel and `local` elsewhere.
+
+In Next.js, add `instrumentation.ts` next to your `app` directory:
+
+```typescript
+import { setWorld } from 'workflow/runtime';
+import { createWorld } from '@workflow-worlds/redis';
+
+export async function register() {
+  if (process.env.NEXT_RUNTIME === 'nodejs') {
+    setWorld(createWorld());
+  }
+}
+```
+
+In Nitro v3, add a plugin and list it in `plugins` in `nitro.config.ts`:
+
+```typescript
+import { definePlugin } from 'nitro';
+import { setWorld } from 'workflow/runtime';
+import { createWorld } from '@workflow-worlds/redis';
+
+export default definePlugin(() => {
+  setWorld(createWorld());
+});
+```
+
+### Run the queue workers in a long-running process
+
+In a function, the World only adds jobs to the queue. The BullMQ workers that deliver jobs to `/.well-known/workflow/v1/flow` start when you call `world.start()`, and they stop when the process exits. A function exits after its request, so with no worker running, every run stays `pending`.
+
+Run a worker on a host that keeps a process alive, such as a container or a VM. Set `WORKFLOW_REDIS_URI` in both the deployed app and the worker, so that both use the same database. Set `baseUrl` to the URL of your deployed app:
 
 ```typescript
 import { createWorld } from '@workflow-worlds/redis';
 
-export default createWorld({
-  redisUrl: process.env.REDIS_URL,
-  keyPrefix: 'myapp',
-});
+const world = createWorld({ baseUrl: 'https://your-app.example.com' });
+await world.start();
 ```
+
+The worker calls the flow route over the public network, and the runtime does not authenticate those calls. [Protect the route](https://github.com/mizzle-dev/workflow-worlds#workflow-5-status) at the network edge, for example by allowing only the worker's IP address.
 
 ## Testing
 
