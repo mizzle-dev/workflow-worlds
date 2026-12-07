@@ -98,7 +98,8 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
 
   // Create indexes
   await Promise.all([
-    chunksCollection.createIndex({ streamName: 1, chunkId: 1 }),
+    // Serves both cursors of a reader and the stream-order reads.
+    chunksCollection.createIndex({ streamName: 1, seq: 1, chunkId: 1 }),
     chunksCollection.createIndex({ chunkId: 1 }, { unique: true }),
     chunksCollection.createIndex(
       { streamName: 1, seq: 1 },
@@ -207,18 +208,21 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
   }
 
-  /** Data chunks up to the first EOF marker, in stream order. */
+  /**
+   * Data chunks in stream order, and whether the stream is closed. An EOF
+   * marker written by 0.3.0 has no position and sorts before every positioned
+   * chunk, so any EOF closes the stream without cutting off the chunks after
+   * it. Writers never append data after closing a stream.
+   */
   async function loadDataChunks(name: string): Promise<{ chunks: Uint8Array[]; done: boolean }> {
     const docs = await chunksCollection
       .find({ streamName: name })
       .sort({ seq: 1, chunkId: 1 })
       .toArray();
-    const chunks: Uint8Array[] = [];
-    for (const doc of docs) {
-      if (doc.eof) return { chunks, done: true };
-      chunks.push(chunkBytes(doc.data));
-    }
-    return { chunks, done: false };
+    return {
+      chunks: docs.filter((doc) => !doc.eof).map((doc) => chunkBytes(doc.data)),
+      done: docs.some((doc) => doc.eof),
+    };
   }
 
   const streams: Streamer['streams'] = {
@@ -332,6 +336,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
                 .sort({ seq: 1, chunkId: 1 })
                 .toArray();
               let enqueued = false;
+              let closed = false;
               for (const row of rows) {
                 if (finished) return;
                 if (row.seq == null) {
@@ -341,18 +346,22 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
                   if (row.seq !== lastSeq + 1) break;
                   lastSeq = row.seq;
                 }
-                const chunk = { eof: row.eof, data: chunkBytes(row.data) };
-                if (chunk.eof) {
-                  finish();
-                  controller.close();
-                  return;
+                if (row.eof) {
+                  closed = true;
+                  continue;
                 }
+                const data = chunkBytes(row.data);
                 if (toSkip > 0) {
                   toSkip--;
-                } else if (chunk.data.byteLength > 0) {
-                  controller.enqueue(Uint8Array.from(chunk.data));
+                } else if (data.byteLength > 0) {
+                  controller.enqueue(Uint8Array.from(data));
                   enqueued = true;
                 }
+              }
+              if (closed) {
+                finish();
+                controller.close();
+                return;
               }
               if (enqueued) return;
               // Writers in another process can't signal this emitter, so poll.
