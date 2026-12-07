@@ -74,25 +74,41 @@ jobs:
       - name: Run tests
         run: pnpm --filter @workflow-worlds/starter test
 
-  # Phase 2b: MongoDB tests
+  # Phase 2b: MongoDB tests. A replica set declares hookForceClaim and a
+  # standalone server does not, so both topologies run.
   test-mongodb:
-    name: Test MongoDB
+    name: Test MongoDB (${{ matrix.topology }})
     runs-on: ubuntu-latest
     needs: build
     timeout-minutes: 10
-
-    services:
-      mongodb:
-        image: mongo:7
-        ports:
-          - 27017:27017
-        options: >-
-          --health-cmd "mongosh --eval 'db.runCommand(\"ping\").ok'"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+    strategy:
+      fail-fast: false
+      matrix:
+        topology: [replset, standalone]
 
     steps:
+      # A services container cannot take the --replSet argument.
+      - name: Start MongoDB
+        run: |
+          if [ "${{ matrix.topology }}" = replset ]; then
+            docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          else
+            docker run -d --name mongo -p 27017:27017 mongo:7
+          fi
+          for i in $(seq 1 60); do
+            docker exec mongo mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          if [ "${{ matrix.topology }}" = replset ]; then
+            docker exec mongo mongosh --quiet --eval "rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] })"
+            for i in $(seq 1 60); do
+              [ "$(docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary')" = true ] && exit 0
+              sleep 1
+            done
+            echo "The replica set never elected a primary" && exit 1
+          fi
+          docker exec mongo mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'
+
       - uses: actions/checkout@v7
 
       - uses: pnpm/action-setup@v6
@@ -113,7 +129,7 @@ jobs:
       - name: Run tests
         run: pnpm --filter @workflow-worlds/mongodb test
         env:
-          WORKFLOW_MONGODB_URI: "mongodb://localhost:27017/workflow-test"
+          WORKFLOW_MONGODB_URI: "mongodb://localhost:27017/workflow-test?directConnection=true"
 
   # Phase 2c: Redis tests
   test-redis:
