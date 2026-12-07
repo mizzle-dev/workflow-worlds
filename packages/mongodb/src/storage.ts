@@ -36,6 +36,7 @@ import {
   FIRST_EVENT_SLOT,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
@@ -87,6 +88,7 @@ import {
   supersededError,
   type Fence,
 } from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 import { generateUlid } from './utils.js';
 
@@ -118,12 +120,21 @@ interface EventDocument extends Document {
   createdAt: Date;
 }
 
+/** A rate limit key's next free slot, shared by every run. */
+interface RateLimitDocument {
+  _id: string;
+  tatUs: number;
+}
+
 interface Tail {
   slot: number | null;
   seqInBand: number;
 }
 
-/** Thrown when the position an insert computed was taken first. */
+/**
+ * Thrown when the position an insert computed was taken first, or another
+ * reservation moved a rate limit key's `tat` first: the commit starts over.
+ */
 class SlotTaken extends Error {}
 
 /** Thrown when a run ended between the read that admitted a write and its commit. */
@@ -299,6 +310,7 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
   const eventsCollection = db.collection<EventDocument>('events');
   const hooksCollection = db.collection<HookDocument>('hooks');
   const waitsCollection = db.collection<WaitDocument>('waits');
+  const rateLimitsCollection = db.collection<RateLimitDocument>('rate_limits');
 
   await migrateEventIndexes(eventsCollection);
 
@@ -989,6 +1001,67 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     } as EventResult;
   }
 
+  /**
+   * A spec 10 rate write. Inside the write's transaction the slot is decided
+   * from the key's `tat`, and the new one stored with the event only if the
+   * key still holds the one read; otherwise the commit starts over and
+   * decides again.
+   */
+  async function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId;
+    const callEvents = correlationId
+      ? (await eventsCollection.find({ runId, correlationId }).toArray()).map(toEvent)
+      : [];
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+
+    const { events } = await commitWith(runId, fence, async (session) => {
+      await ensureRunAlive(runId, session, async () => {});
+      const stored =
+        plan.kind === 'reserve'
+          ? await rateLimitsCollection.findOne({ _id: plan.call.key }, { session })
+          : null;
+      const { event: rate, reserved } = decideRateWrite(plan, stored?.tatUs, Date.now(), at);
+      if (reserved) {
+        try {
+          if (stored) {
+            const { matchedCount } = await rateLimitsCollection.updateOne(
+              { _id: reserved.key, tatUs: stored.tatUs },
+              { $set: { tatUs: reserved.tatUs } },
+              { session }
+            );
+            if (matchedCount === 0) throw new SlotTaken();
+          } else {
+            await rateLimitsCollection.insertOne({ _id: reserved.key, tatUs: reserved.tatUs }, { session });
+          }
+        } catch (error) {
+          if (isMongoDuplicateKeyError(error)) throw new SlotTaken();
+          throw error;
+        }
+      }
+      return {
+        value: undefined,
+        events: [{ ...rate, correlationId, specVersion, createdAt: at }],
+      };
+    });
+
+    const event = events[0];
+    const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+    return {
+      event: filterEvent(event, resolveData),
+      allocated: 1,
+      ...(skipped ?? {}),
+    } as EventResult;
+  }
+
   async function createEvent(
     runId: string | null,
     data: AnyEventRequest,
@@ -1208,6 +1281,10 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
 
     const fence9 = fenceFor(model, fence);
     const at = eventTime(fence9, params, now);
+
+    if (isRateEventType(data.eventType)) {
+      return appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount);
+    }
 
     if (model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)) {
       return appendStepOrWait9(

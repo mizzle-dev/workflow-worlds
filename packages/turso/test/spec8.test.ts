@@ -2,7 +2,7 @@
  * Spec 8 Compatibility Test Suite for Turso World
  *
  * Pins WORKFLOW_SPEC_VERSION=8 so createTestSuite verifies spec 8 runs still
- * pass on a World that defaults to spec 9. Scoped to hooks so singleFork mode
+ * pass on a World that defaults to spec 10. Scoped to hooks so singleFork mode
  * does not leak WORKFLOW_SPEC_VERSION into spec.test.ts.
  */
 

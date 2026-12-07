@@ -43,6 +43,13 @@
       "when": 1796679738938,
       "tag": "0005_spec9_in_band_fence",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796681221478,
+      "tag": "0006_spec10_rate_limits",
+      "breakpoints": true
     }
   ]
 }

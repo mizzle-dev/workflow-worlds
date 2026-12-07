@@ -50,13 +50,14 @@ export function createWorld(config: StarterWorldConfig = {}): World {
   const { streams, purgeRunStreams } = createStreamer(config);
   const storage = createStorage({ purgeRunStreams });
   const { queue, start: startQueue, close: closeQueue } = createQueue(config);
-  const capabilities = { inBandFence: true, maxConcurrency: true } as const;
+  const capabilities = { inBandFence: true, maxConcurrency: true, rateLimits: true } as const;
 
   debug('Initialization complete');
 
   return {
     specVersion: mintedSpecVersion(process.env, {
       inBandFence: capabilities.inBandFence,
+      rateLimits: capabilities.rateLimits,
     }),
     capabilities,
 

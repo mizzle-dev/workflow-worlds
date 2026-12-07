@@ -43,6 +43,7 @@ import {
   FIRST_EVENT_SLOT,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
@@ -81,6 +82,7 @@ import {
   supersededError,
   type Fence,
 } from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import {
   serializeForRedis,
   deserializeFromRedis,
@@ -192,6 +194,9 @@ export async function createStorage(options: {
     waitPrefix: (runId: string) => `${prefix}:waits:${runId}:`,
     wait: (runId: string, waitId: string) => `${prefix}:waits:${runId}:${waitId}`,
     waitsIdxRun: (runId: string) => `${prefix}:waits:idx:run:${runId}`,
+
+    // Rate limit keys, shared by every run: a hash holding `tat`
+    rateLimit: (key: string) => `${prefix}:rate:${key}`,
   };
 
   async function readHash<T>(key: string): Promise<T | null> {
@@ -797,6 +802,78 @@ export async function createStorage(options: {
   }
 
   /**
+   * A spec 10 rate write. The slot is decided from the key's `tat`, and the
+   * script that commits the event stores the new `tat` only if the key still
+   * holds the one read; when another reservation moved it first, this one
+   * reads it again and decides again.
+   */
+  async function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId;
+    const callEventIds = correlationId
+      ? await redis.zrange(keys.eventsCorrelation(runId, correlationId), 0, -1)
+      : [];
+    const plan = planRateWrite(
+      currentRun,
+      data,
+      fence,
+      await readEvents(runId, callEventIds),
+      Date.now()
+    );
+    const rateKey = plan.kind === 'reserve' ? keys.rateLimit(plan.call.key) : undefined;
+    const fencePlan = fencePlanFor(runId, fence)!;
+
+    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+      const tat = rateKey ? await redis.hget(rateKey, 'tat') : null;
+      const { event: rate, reserved } = decideRateWrite(
+        plan,
+        tat === null ? undefined : Number(tat),
+        Date.now(),
+        at
+      );
+      const guards: Guard[] = [{ t: 'status_not_in', k: keys.run(runId), v: TERMINAL_RUN }];
+      const ops: Op[] = [];
+      if (rateKey && reserved) {
+        guards.push({ t: 'field_eq', k: rateKey, f: 'tat', v: tat });
+        ops.push({ o: 'hset', k: rateKey, fields: ['tat', String(reserved.tatUs)] });
+      }
+      const body: Record<string, unknown> = { ...rate, correlationId, specVersion, createdAt: at };
+      const result = await commit(redis, {
+        guards,
+        ops,
+        event: eventAppend(runId, body, correlationId),
+        fence: fencePlan,
+      });
+      if (result.ok) {
+        const event = { ...body, runId, eventId: result.eventId! } as Event;
+        const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+        return {
+          event: filterEvent(event, resolveData),
+          allocated: result.eventIds.length,
+          ...(skipped ?? {}),
+        } as EventResult;
+      }
+      if ('superseded' in result) {
+        throw supersededError(runId, fencePlan.expected, result.superseded);
+      }
+      // The run ended: decide again from the run, which refuses the write.
+      if (result.failedGuard === 1) throw new Retry();
+    }
+    throw new WorkflowWorldError(
+      `Could not reserve a rate limit slot for run "${runId}" after ${MAX_COMMIT_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
+  }
+
+  /**
    * One decision for one event: read, validate, commit under guards that hold
    * the decision's premises. Throws {@link Retry} when they stop holding.
    */
@@ -947,6 +1024,10 @@ export async function createStorage(options: {
     const at = eventTime(fence9, params, now);
     const atIso = at.toISOString();
     const fencePlan = fencePlanFor(runId, fence9);
+
+    if (isRateEventType(data.eventType)) {
+      return appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount);
+    }
 
     if (model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)) {
       return appendStepOrWait9(

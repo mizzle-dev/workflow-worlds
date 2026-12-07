@@ -51,6 +51,7 @@ import {
   FIRST_EVENT_SLOT,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
@@ -78,11 +79,14 @@ import {
   supersededError,
   type Fence,
 } from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
 import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 import { generateUlid } from './utils.js';
 
 
 const TERMINAL_RUN_SQL = `('completed', 'failed', 'cancelled')`;
+/** Reservations decided again after another moved the key's `tat` first. */
+const RATE_RESERVE_MAX_ATTEMPTS = 25;
 const TERMINAL_STEP_SQL = `('completed', 'failed', 'cancelled')`;
 
 /** How many times an attribute write retries a lost compare-and-set. */
@@ -268,6 +272,10 @@ function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Even
 function isTripwire(error: unknown): boolean {
   const message = String((error as { message?: unknown })?.message ?? '');
   return message.includes('in_band_superseded');
+}
+
+function isRateTatMoved(error: unknown): boolean {
+  return String((error as { message?: unknown })?.message ?? '').includes('rate_tat_moved');
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -800,6 +808,99 @@ export function createStorage(config: StorageConfig): Storage {
     } as EventResult;
   }
 
+  /**
+   * A spec 10 rate write. The slot is decided from the key's `tat_us`, and the
+   * batch that commits the event stores the new one, aborted by the rate
+   * tripwire when the key no longer holds the one read: this write then reads
+   * it again and decides again.
+   */
+  async function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    atStr: string,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId;
+    const callEvents = correlationId
+      ? (
+          await client.execute({
+            sql: 'SELECT * FROM workflow_events WHERE run_id = ? AND correlation_id = ?',
+            args: [runId, correlationId],
+          })
+        ).rows.map(rowToEvent)
+      : [];
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+    const rateKey = plan.kind === 'reserve' ? plan.call.key : undefined;
+
+    for (let attempt = 0; attempt < RATE_RESERVE_MAX_ATTEMPTS; attempt++) {
+      const tatUs = rateKey
+        ? toNumber(
+            (
+              await client.execute({
+                sql: 'SELECT tat_us FROM workflow_rate_limits WHERE key = ?',
+                args: [rateKey],
+              })
+            ).rows[0]?.tat_us
+          )
+        : undefined;
+      const { event: rate, reserved } = decideRateWrite(plan, tatUs, Date.now(), new Date(atStr));
+      const statements: InStatement[] = [];
+      if (reserved) {
+        statements.push({
+          sql: `INSERT INTO workflow_rate_tripwire (moved)
+                SELECT 1 WHERE (SELECT tat_us FROM workflow_rate_limits WHERE key = ?) IS NOT ?`,
+          args: [reserved.key, tatUs ?? null],
+        });
+      }
+      statements.push(
+        appendEventStatement({
+          runId,
+          eventType: rate.eventType,
+          correlationId,
+          payload: { eventData: rate.eventData },
+          specVersion,
+          createdAt: atStr,
+          inBand: true,
+          guard: 'runAlive',
+        })
+      );
+      if (reserved) {
+        statements.push({
+          sql: `INSERT INTO workflow_rate_limits (key, tat_us) SELECT ?, ? WHERE changes() > 0
+                ON CONFLICT (key) DO UPDATE SET tat_us = excluded.tat_us`,
+          args: [reserved.key, reserved.tatUs],
+        });
+      }
+
+      let results: ResultSet[];
+      try {
+        results = await writeBatch(statements, { runId, fence });
+      } catch (error) {
+        if (isRateTatMoved(error)) continue;
+        throw error;
+      }
+      const eventRows = results[reserved ? 1 : 0].rows;
+      if (eventRows.length === 0) {
+        throw new EntityConflictError(`Cannot write ${data.eventType} to run "${runId}": it has ended`);
+      }
+      const event = rowToEvent(eventRows[0]);
+      const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+      return {
+        event: filterEvent(event, resolveData),
+        allocated: 1,
+        ...(skipped ?? {}),
+      } as EventResult;
+    }
+    throw new WorkflowWorldError(
+      `Could not reserve a rate limit slot for run "${runId}" after ${RATE_RESERVE_MAX_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
+  }
+
   async function createEvent(
     runId: string | null,
     data: AnyEventRequest,
@@ -1052,6 +1153,18 @@ export function createStorage(config: StorageConfig): Storage {
         const atStr = at.toISOString();
         const eventSpecVersion =
           data.specVersion ?? currentRun.specVersion ?? SPEC_VERSION_CURRENT;
+
+        if (isRateEventType(data.eventType)) {
+          return appendRate(
+            currentRun,
+            data,
+            fence9,
+            atStr,
+            eventSpecVersion,
+            resolveData,
+            params?.eventCount
+          );
+        }
 
         if (model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)) {
           return appendStepOrWait9(

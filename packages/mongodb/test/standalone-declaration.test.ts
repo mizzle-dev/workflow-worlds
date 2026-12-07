@@ -9,6 +9,7 @@ import { WorkflowWorldError } from '@workflow/errors';
 import {
   IN_BAND_SEQ_AT_RUN_CREATION,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
 } from '@workflow/world';
 import { createWorld, declaresInBandFence } from '../dist/index.js';
@@ -108,8 +109,12 @@ describe('declaresInBandFence', () => {
 
     try {
       const fenced = createWorld({ mongoUrl: 'mongodb://127.0.0.1:27017/wf?replicaSet=rs0' });
-      expect(fenced.capabilities).toEqual({ inBandFence: true, maxConcurrency: true });
-      expect(fenced.specVersion).toBe(SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      expect(fenced.capabilities).toEqual({
+        inBandFence: true,
+        maxConcurrency: true,
+        rateLimits: true,
+      });
+      expect(fenced.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 
       const standalone = createWorld({ mongoUrl: 'mongodb://127.0.0.1:27017/wf' });
       expect(standalone.capabilities).toEqual({ maxConcurrency: true });
@@ -255,8 +260,12 @@ describe('standalone fail-closed refusal and spec 8 compatibility', () => {
       // Forcing WORKFLOW_MONGODB_IN_BAND_FENCE=true on standalone fails closed.
       process.env.WORKFLOW_MONGODB_IN_BAND_FENCE = 'true';
       const forcedWorld = createWorld({ mongoUrl: uri, databaseName: dbName });
-      expect(forcedWorld.capabilities).toEqual({ inBandFence: true, maxConcurrency: true });
-      expect(forcedWorld.specVersion).toBe(SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      expect(forcedWorld.capabilities).toEqual({
+        inBandFence: true,
+        maxConcurrency: true,
+        rateLimits: true,
+      });
+      expect(forcedWorld.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 
       const err = await forcedWorld.events
         .create(null, {
