@@ -13,7 +13,7 @@ import type {
   StreamInfoResponse,
   Streamer,
 } from '@workflow/world';
-import { MongoClient } from 'mongodb';
+import { MongoBulkWriteError, MongoClient } from 'mongodb';
 import { debug, generateUlid } from './utils.js';
 
 const POLL_INTERVAL_MS = 100;
@@ -25,6 +25,11 @@ const POLL_INTERVAL_MS = 100;
 interface StreamChunk {
   chunkId: string;
   streamName: string;
+  /**
+   * The chunk's position in its stream, from 1, claimed by the insert that
+   * stores it. Chunks written before positions existed have none.
+   */
+  seq?: number;
   data: Uint8Array;
   eof: boolean;
   createdAt: Date;
@@ -95,6 +100,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
   await Promise.all([
     chunksCollection.createIndex({ streamName: 1, chunkId: 1 }),
     chunksCollection.createIndex({ chunkId: 1 }, { unique: true }),
+    chunksCollection.createIndex(
+      { streamName: 1, seq: 1 },
+      { unique: true, partialFilterExpression: { seq: { $exists: true } } }
+    ),
     streamRunsCollection.createIndex({ runId: 1 }),
     streamRunsCollection.createIndex({ runId: 1, streamName: 1 }, { unique: true }),
   ]);
@@ -160,23 +169,50 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     return new Uint8Array((data as { buffer?: ArrayBuffer })?.buffer ?? new ArrayBuffer(0));
   }
 
-  async function insertChunks(name: string, chunks: (string | Uint8Array)[]): Promise<void> {
-    if (chunks.length === 0) return;
-    // Allocate every ID before writing so the batch keeps its order.
-    const docs: StreamChunk[] = chunks.map((chunk) => ({
-      chunkId: `chnk_${generateUlid()}`,
-      streamName: name,
-      data: typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk,
-      eof: false,
-      createdAt: new Date(),
-    }));
-    await chunksCollection.insertMany(docs.map((doc) => ({ ...doc })), { ordered: true });
+  /**
+   * Appends chunks at the next free positions. The unique `(streamName, seq)`
+   * index settles writers that race for a position: the loser re-reads the
+   * last position and retries the chunks it has not stored. A position
+   * therefore exists only once its chunk is stored, so positions have no
+   * gaps and readers can wait for the next one.
+   */
+  async function appendChunks(name: string, parts: { data: Uint8Array; eof: boolean }[]): Promise<void> {
+    let pending = parts;
+    while (pending.length > 0) {
+      const last = await chunksCollection.findOne(
+        { streamName: name, seq: { $exists: true } },
+        { sort: { seq: -1 }, projection: { seq: 1 } }
+      );
+      const next = (last?.seq ?? 0) + 1;
+      const docs: StreamChunk[] = pending.map(({ data, eof }, i) => ({
+        chunkId: `chnk_${generateUlid()}`,
+        streamName: name,
+        seq: next + i,
+        data,
+        eof,
+        createdAt: new Date(),
+      }));
+      try {
+        await chunksCollection.insertMany(docs, { ordered: true });
+        pending = [];
+      } catch (error) {
+        if (!(error instanceof MongoBulkWriteError) || error.code !== 11000) throw error;
+        pending = pending.slice(error.insertedCount);
+      }
+    }
     emitter.emit(`append:${name}`);
   }
 
-  /** Data chunks up to the first EOF marker, in order. */
+  function toBytes(chunk: string | Uint8Array): Uint8Array {
+    return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
+  }
+
+  /** Data chunks up to the first EOF marker, in stream order. */
   async function loadDataChunks(name: string): Promise<{ chunks: Uint8Array[]; done: boolean }> {
-    const docs = await chunksCollection.find({ streamName: name }).sort({ chunkId: 1 }).toArray();
+    const docs = await chunksCollection
+      .find({ streamName: name })
+      .sort({ seq: 1, chunkId: 1 })
+      .toArray();
     const chunks: Uint8Array[] = [];
     for (const doc of docs) {
       if (doc.eof) return { chunks, done: true };
@@ -192,7 +228,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
       // Await runId if it's a promise (ensures proper ordering)
       await registerStream(await runId, name);
-      await insertChunks(name, [chunk]);
+      await appendChunks(name, [{ data: toBytes(chunk), eof: false }]);
     },
 
     /**
@@ -204,7 +240,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
       chunks: (string | Uint8Array)[]
     ): Promise<void> {
       await registerStream(await runId, name);
-      await insertChunks(name, chunks);
+      await appendChunks(name, chunks.map((chunk) => ({ data: toBytes(chunk), eof: false })));
     },
 
     /**
@@ -212,20 +248,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
      */
     async close(runId: string, name: string): Promise<void> {
       await registerStream(await runId, name);
-
-      const chunkId = `chnk_${generateUlid()}`;
-      const streamChunk: StreamChunk = {
-        chunkId,
-        streamName: name,
-        data: new Uint8Array(0),
-        eof: true,
-        createdAt: new Date(),
-      };
-
-      // Store EOF marker
-      await chunksCollection.insertOne(streamChunk);
-
-      emitter.emit(`append:${name}`);
+      await appendChunks(name, [{ data: new Uint8Array(0), eof: true }]);
     },
 
     async list(runId: string): Promise<string[]> {
@@ -274,8 +297,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
         toSkip = Math.max(0, chunks.length + toSkip);
       }
 
-      // Chunk IDs sort in write order, so the last one read is the cursor.
-      let cursor = '';
+      // Chunks written before positions existed sort first and are read only
+      // by the first query. After that the reader takes positions in order.
+      let lastSeq = 0;
+      let started = false;
       let appended = false;
       let finished = false;
       let wake: (() => void) | undefined;
@@ -296,19 +321,24 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
             while (!finished) {
               appended = false;
               const rows = await chunksCollection
-                .find({ streamName: name, chunkId: { $gt: cursor } })
-                .sort({ chunkId: 1 })
+                .find(started ? { streamName: name, seq: { $gt: lastSeq } } : { streamName: name })
+                .sort({ seq: 1, chunkId: 1 })
                 .toArray();
+              started = true;
               let enqueued = false;
               for (const row of rows) {
                 if (finished) return;
-                const chunk = { chunkId: row.chunkId, eof: row.eof, data: chunkBytes(row.data) };
+                if (row.seq != null) {
+                  // The chunk before this one has not committed yet.
+                  if (row.seq !== lastSeq + 1) break;
+                  lastSeq = row.seq;
+                }
+                const chunk = { eof: row.eof, data: chunkBytes(row.data) };
                 if (chunk.eof) {
                   finish();
                   controller.close();
                   return;
                 }
-                cursor = chunk.chunkId;
                 if (toSkip > 0) {
                   toSkip--;
                 } else if (chunk.data.byteLength > 0) {
@@ -318,7 +348,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
               }
               if (enqueued) return;
               // Writers in another process can't signal this emitter, so poll.
-              if (!appended) {
+              if (!appended && !finished) {
                 await new Promise<void>((resolve) => {
                   const timer = setTimeout(resolve, POLL_INTERVAL_MS);
                   wake = () => {

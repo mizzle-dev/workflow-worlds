@@ -111,12 +111,12 @@ export function createStreamer(config: StreamerConfig): Streamer {
   }
 
   /**
-   * Data chunks only, in order, up to the first EOF marker. A producer that
+   * Data chunks only, in commit order, up to the first EOF marker. A producer that
    * retries its close can append rows after the first EOF; readers ignore them.
    */
   async function loadDataChunks(name: string): Promise<{ chunks: StreamChunk[]; done: boolean }> {
     const result = await client.execute({
-      sql: `SELECT * FROM stream_chunks WHERE stream_name = ? ORDER BY chunk_id ASC`,
+      sql: `SELECT * FROM stream_chunks WHERE stream_name = ? ORDER BY rowid ASC`,
       args: [name],
     });
     const chunks: StreamChunk[] = [];
@@ -216,8 +216,9 @@ export function createStreamer(config: StreamerConfig): Streamer {
         toSkip = Math.max(0, chunks.length + toSkip);
       }
 
-      // Chunk IDs sort in write order, so the last one read is the cursor.
-      let cursor = '';
+      // SQLite assigns rowids in commit order, so a reader that resumes after
+      // the last rowid it read can't miss a chunk that committed late.
+      let cursor = 0;
       let appended = false;
       let finished = false;
       let wake: (() => void) | undefined;
@@ -238,21 +239,21 @@ export function createStreamer(config: StreamerConfig): Streamer {
             while (!finished) {
               appended = false;
               const { rows } = await client.execute({
-                sql: `SELECT * FROM stream_chunks
-                      WHERE stream_name = ? AND chunk_id > ?
-                      ORDER BY chunk_id ASC`,
+                sql: `SELECT rowid, * FROM stream_chunks
+                      WHERE stream_name = ? AND rowid > ?
+                      ORDER BY rowid ASC`,
                 args: [name, cursor],
               });
               let enqueued = false;
               for (const row of rows) {
                 if (finished) return;
                 const chunk = rowToChunk(row);
+                cursor = Number(row.rowid);
                 if (chunk.eof) {
                   finish();
                   controller.close();
                   return;
                 }
-                cursor = chunk.chunkId;
                 if (toSkip > 0) {
                   toSkip--;
                 } else if (chunk.data.byteLength > 0) {
@@ -262,7 +263,7 @@ export function createStreamer(config: StreamerConfig): Streamer {
               }
               if (enqueued) return;
               // Writers in another process can't signal this emitter, so poll.
-              if (!appended) {
+              if (!appended && !finished) {
                 await new Promise<void>((resolve) => {
                   const timer = setTimeout(resolve, POLL_INTERVAL_MS);
                   wake = () => {
