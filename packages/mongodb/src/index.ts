@@ -97,10 +97,15 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
         await client.connect();
         debug('Connected. Initializing components...');
 
-        const [storageResult, queueResult, streamerResult] = await Promise.all([
-          createStorage({ ...resolvedConfig, client, databaseName }),
+        const streamerResult = await createStreamer({ ...resolvedConfig, client, databaseName });
+        const [storageResult, queueResult] = await Promise.all([
+          createStorage({
+            ...resolvedConfig,
+            client,
+            databaseName,
+            purgeRunStreams: streamerResult.purgeRunStreams,
+          }),
           createQueue({ ...resolvedConfig, client, databaseName }),
-          createStreamer({ ...resolvedConfig, client, databaseName }),
         ]);
 
         debug('Initialization complete');

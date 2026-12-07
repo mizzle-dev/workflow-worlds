@@ -77,6 +77,7 @@ export interface StreamerConfig {
  */
 export async function createStreamer(config: StreamerConfig = {}): Promise<{
   streamer: Streamer;
+  purgeRunStreams: (runId: string) => Promise<void>;
   client: MongoClient;
   close: () => Promise<void>;
 }> {
@@ -95,6 +96,7 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
   );
   const chunksCollection = db.collection<StreamChunk>('stream_chunks');
   const streamRunsCollection = db.collection<StreamRun>('stream_runs');
+  const runsCollection = db.collection<{ runId: string; expiredAt?: Date }>('runs');
 
   // Create indexes
   await Promise.all([
@@ -204,6 +206,18 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     emitter.emit(`append:${name}`);
   }
 
+  /**
+   * Empties what a write stored for a run whose data was purged: a step still
+   * running when its run ended must not leave data. The purge stamps the
+   * run's `expiredAt` before its last pass over the streams, so either that
+   * pass empties these or this check sees the stamp.
+   */
+  async function dropIfPurged(runId: string, name: string): Promise<void> {
+    if (await runsCollection.findOne({ runId, expiredAt: { $exists: true } }, { projection: { _id: 1 } })) {
+      await purgeStreams([name]);
+    }
+  }
+
   function toBytes(chunk: string | Uint8Array): Uint8Array {
     return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
   }
@@ -239,8 +253,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
      */
     async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
       // Await runId if it's a promise (ensures proper ordering)
-      await registerStream(await runId, name);
+      const resolvedRunId = await runId;
+      await registerStream(resolvedRunId, name);
       await appendChunks(name, [{ data: toBytes(chunk), eof: false }]);
+      await dropIfPurged(resolvedRunId, name);
     },
 
     /**
@@ -251,8 +267,10 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
       name: string,
       chunks: (string | Uint8Array)[]
     ): Promise<void> {
-      await registerStream(await runId, name);
+      const resolvedRunId = await runId;
+      await registerStream(resolvedRunId, name);
       await appendChunks(name, chunks.map((chunk) => ({ data: toBytes(chunk), eof: false })));
+      await dropIfPurged(resolvedRunId, name);
     },
 
     /**
@@ -403,8 +421,29 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
     },
   };
 
+  /**
+   * Empties a purged run's streams and leaves each one closed. Each data
+   * chunk becomes an end marker in place rather than being deleted: a reader
+   * waits for the position after the last one it read, so deleting positions
+   * would leave it waiting forever.
+   */
+  async function purgeRunStreams(runId: string): Promise<void> {
+    await purgeStreams(await streams.list(runId));
+  }
+
+  async function purgeStreams(names: string[]): Promise<void> {
+    for (const name of names) {
+      await chunksCollection.updateMany(
+        { streamName: name, eof: false },
+        { $set: { data: new Uint8Array(0), eof: true } }
+      );
+      await appendChunks(name, [{ data: new Uint8Array(0), eof: true }]);
+    }
+  }
+
   return {
     streamer: { streams },
+    purgeRunStreams,
     client,
     close: async () => {
       if (changeStream) {

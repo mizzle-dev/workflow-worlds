@@ -192,6 +192,10 @@ jobs:
         working-directory: .upstream
         run: bash ../.worlds/scripts/e2e-start-world.sh workbench/${{ env.APP_NAME }}
 
+      - name: Enable the retention tests
+        working-directory: .upstream
+        run: bash ../.worlds/scripts/e2e-enable-retention.sh .
+
       - name: Run E2E tests
         working-directory: .upstream
         env:
@@ -300,6 +304,10 @@ jobs:
       - name: Start the World in the workbench
         working-directory: .upstream
         run: bash ../.worlds/scripts/e2e-start-world.sh workbench/${{ env.APP_NAME }}
+
+      - name: Enable the retention tests
+        working-directory: .upstream
+        run: bash ../.worlds/scripts/e2e-enable-retention.sh .
 
       - name: Run E2E tests
         working-directory: .upstream
@@ -410,6 +418,10 @@ jobs:
       - name: Start the World in the workbench
         working-directory: .upstream
         run: bash ../.worlds/scripts/e2e-start-world.sh workbench/${{ env.APP_NAME }}
+
+      - name: Enable the retention tests
+        working-directory: .upstream
+        run: bash ../.worlds/scripts/e2e-enable-retention.sh .
 
       - name: Run E2E tests
         working-directory: .upstream

@@ -178,7 +178,8 @@ export function createWorld(config: TursoWorldConfig = {}): World {
 
         // Note: Schema must be created by running: pnpm exec workflow-turso-setup
         // Create components
-        const storage = createStorage({ client });
+        const streamer = createStreamer({ client });
+        const storage = createStorage({ client, purgeRunStreams: streamer.purgeRunStreams });
         const queueResult = createQueue({
           client,
           baseUrl: config.baseUrl,
@@ -187,7 +188,6 @@ export function createWorld(config: TursoWorldConfig = {}): World {
           maxRetries: config.maxRetries,
           pollIntervalMs: config.pollIntervalMs,
         });
-        const streamer = createStreamer({ client });
 
         return {
           storage,

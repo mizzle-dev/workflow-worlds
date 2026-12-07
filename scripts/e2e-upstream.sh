@@ -492,6 +492,10 @@ fi
 # upstream workbench does not call.
 bash "$SCRIPT_DIR/e2e-start-world.sh" "$UPSTREAM_DIR/workbench/$APP_NAME"
 
+# These Worlds implement `experimental_retention: 0`; upstream runs that test
+# only against the Vercel World.
+bash "$SCRIPT_DIR/e2e-enable-retention.sh" "$UPSTREAM_DIR"
+
 # =============================================================================
 # Step 7: Set environment variables
 # =============================================================================

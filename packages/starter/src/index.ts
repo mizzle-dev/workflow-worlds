@@ -47,9 +47,9 @@ export interface StarterWorldConfig extends QueueConfig, StreamerConfig {
 export function createWorld(config: StarterWorldConfig = {}): World {
   debug('Creating world with config:', config);
 
-  const storage = createStorage();
+  const { streams, purgeRunStreams } = createStreamer(config);
+  const storage = createStorage({ purgeRunStreams });
   const { queue, start: startQueue } = createQueue(config);
-  const streamer = createStreamer(config);
 
   debug('Initialization complete');
 
@@ -62,8 +62,7 @@ export function createWorld(config: StarterWorldConfig = {}): World {
     // Spread all queue methods
     ...queue,
 
-    // Spread all streamer methods
-    ...streamer,
+    streams,
 
     /**
      * Starts the queue processor.

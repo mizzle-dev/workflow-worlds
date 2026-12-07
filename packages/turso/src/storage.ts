@@ -53,6 +53,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
@@ -62,6 +63,7 @@ import {
   validateUlidTimestamp,
 } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
+import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 import { generateUlid } from './utils.js';
 
 
@@ -70,6 +72,9 @@ const TERMINAL_STEP_SQL = `('completed', 'failed', 'cancelled')`;
 
 /** How many times an attribute write retries a lost compare-and-set. */
 const ATTR_SET_MAX_ATTEMPTS = 20;
+
+/** How many times a purge retries after another write to the run lands under it. */
+const PURGE_MAX_ATTEMPTS = 20;
 
 // =============================================================================
 // Encoding helpers
@@ -152,6 +157,7 @@ function rowToRun(row: Row): WorkflowRun {
     attributes: decodeCbor<Record<string, string>>(row.attributes) ?? {},
     startedAt: toDate(row.started_at),
     completedAt: toDate(row.completed_at),
+    expiredAt: toDate(row.expired_at),
     createdAt: toDate(row.created_at) ?? new Date(),
     updatedAt: toDate(row.updated_at) ?? new Date(),
   } as WorkflowRun;
@@ -266,6 +272,8 @@ function isUniqueViolation(error: unknown): boolean {
 
 export interface StorageConfig {
   client: Client;
+  /** Deletes a purged run's stream chunks, which live in the streamer. */
+  purgeRunStreams?: (runId: string) => Promise<void>;
 }
 
 export function createStorage(config: StorageConfig): Storage {
@@ -341,6 +349,86 @@ export function createStorage(config: StorageConfig): Storage {
 
   async function writeBatch(statements: InStatement[]): Promise<ResultSet[]> {
     return client.batch(statements, 'write');
+  }
+
+  /**
+   * A finished zero-retention run with no `expiredAt` lost its purge: the
+   * process stopped between the terminal commit and the purge. Reading it
+   * finishes the purge, so its data never outlives the first read.
+   */
+  async function purgedOnRead(run: WorkflowRun): Promise<WorkflowRun | undefined> {
+    if (run.expiredAt || !purgesOnFinish(run)) return undefined;
+    return purgeRunIfRequested(run.runId);
+  }
+
+  /**
+   * Deletes a finished run's user data when it asked for zero retention (see
+   * retention.ts). Idempotent, so it also runs after a step write or a
+   * redelivered terminal event, which purges what a late write stored or
+   * what a crash left behind.
+   *
+   * The rows are read in one snapshot and rewritten in one write batch that
+   * applies only while the run's last event is still the one the snapshot
+   * saw. Every write that changes a step or a hook appends an event, so a
+   * write that lands in between makes the batch change nothing and the purge
+   * reads again.
+   */
+  async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+    const current = await getRunRow(runId);
+    if (!current || !purgesOnFinish(rowToRun(current))) return undefined;
+    // Streams go before the run is stamped, so a crash between the two leaves
+    // a run `purgedOnRead` repairs, and again after, for chunks a step wrote
+    // in between (writes are refused only once the stamp lands).
+    await config.purgeRunStreams?.(runId);
+    const lastEventSql = `(SELECT event_id FROM workflow_events WHERE run_id = ? ORDER BY event_id DESC LIMIT 1) IS ?`;
+    for (let attempt = 0; attempt < PURGE_MAX_ATTEMPTS; attempt++) {
+      const [last, runs, steps, events, hooks] = await client.batch(
+        [
+          { sql: 'SELECT event_id FROM workflow_events WHERE run_id = ? ORDER BY event_id DESC LIMIT 1', args: [runId] },
+          { sql: 'SELECT * FROM workflow_runs WHERE run_id = ?', args: [runId] },
+          { sql: 'SELECT * FROM workflow_steps WHERE run_id = ?', args: [runId] },
+          { sql: 'SELECT * FROM workflow_events WHERE run_id = ?', args: [runId] },
+          { sql: 'SELECT * FROM workflow_hooks WHERE run_id = ?', args: [runId] },
+        ],
+        'read'
+      );
+      const guardArgs: InValue[] = [runId, (last.rows[0]?.event_id as string | undefined) ?? null];
+      const { run, stub } = purgedRun(rowToRun(runs.rows[0]), new Date());
+      const statements: InStatement[] = [
+        {
+          sql: `UPDATE workflow_runs SET input = ?, output = ?, error = ?, expired_at = ? WHERE run_id = ? AND ${lastEventSql}`,
+          args: [encodeCbor(run.input), encodeCbor(run.output), encodeCbor(run.error), toIso(run.expiredAt), runId, ...guardArgs],
+        },
+      ];
+      for (const row of steps.rows) {
+        const step = purgedStep(rowToStep(row), stub);
+        statements.push({
+          sql: `UPDATE workflow_steps SET input = ?, output = ?, error = ? WHERE id = ? AND ${lastEventSql}`,
+          args: [encodeCbor(step.input), encodeCbor(step.output), encodeCbor(step.error), String(row.id), ...guardArgs],
+        });
+      }
+      for (const row of events.rows) {
+        const payload = decodeCbor<{ eventData?: Record<string, unknown> }>(row.payload);
+        if (!payload?.eventData) continue;
+        const eventData = purgedEventData(String(row.type), payload.eventData, stub);
+        statements.push({
+          sql: `UPDATE workflow_events SET payload = ? WHERE run_id = ? AND event_id = ? AND ${lastEventSql}`,
+          args: [encodeCbor({ ...payload, eventData }), runId, String(row.event_id), ...guardArgs],
+        });
+      }
+      for (const row of hooks.rows) {
+        const hook = purgedHook(rowToHook(row), stub);
+        statements.push({
+          sql: `UPDATE workflow_hooks SET metadata = ? WHERE hook_id = ? AND ${lastEventSql}`,
+          args: [encodeCbor(hook.metadata), String(row.hook_id), ...guardArgs],
+        });
+      }
+      const [runResult] = await writeBatch(statements);
+      if (runResult.rowsAffected === 0) continue;
+      await config.purgeRunStreams?.(runId);
+      return run;
+    }
+    throw new WorkflowWorldError(`Could not purge run "${runId}" under contention`, { status: 503 });
   }
 
   /**
@@ -593,6 +681,10 @@ export function createStorage(config: StorageConfig): Storage {
     // Terminal run guards
     // =========================================================================
     if (runIsTerminal) {
+      // A redelivered terminal event finishes a purge a crash cut short.
+      const purged = isTerminalRunEventType(data.eventType)
+        ? await purgeRunIfRequested(runId)
+        : undefined;
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
         const [result] = await writeBatch([
           appendEventStatement({
@@ -605,7 +697,7 @@ export function createStorage(config: StorageConfig): Storage {
         ]);
         return {
           event: filterEvent(rowToEvent(result.rows[0]), resolveData),
-          run: filterRun(currentRun, entityRD),
+          run: filterRun(purged ?? currentRun, entityRD),
         };
       }
       if (data.eventType === 'run_started') {
@@ -762,7 +854,8 @@ export function createStorage(config: StorageConfig): Storage {
           );
         }
         const run = rowToRun((await getRunRow(runId))!);
-        return finish(results[1].rows[0], { run: filterRun(run, entityRD) });
+        const purged = await purgeRunIfRequested(runId);
+        return finish(results[1].rows[0], { run: filterRun(purged ?? run, entityRD) });
       }
 
       case 'attr_set': {
@@ -996,6 +1089,13 @@ export function createStorage(config: StorageConfig): Storage {
         if (results[1].rows.length === 0) {
           return stepNotUpdated(stepId);
         }
+        // A step still running when its run ended may settle afterwards. The
+        // purge re-reads the run after this commit, so a run that ended after
+        // `currentRun` was read is caught too. A run that never asked for
+        // zero retention cannot start asking, since `$retention` is reserved.
+        if (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) {
+          await purgeRunIfRequested(runId);
+        }
         const step = rowToStep((await getStepRow(runId, stepId))!);
         return finish(results[1].rows[0], { step: filterStep(step, entityRD) });
       }
@@ -1189,7 +1289,8 @@ export function createStorage(config: StorageConfig): Storage {
       async get(id: string, params?: { resolveData?: ResolveData }) {
         const row = await getRunRow(id);
         if (!row) throw new WorkflowRunNotFoundError(id);
-        return filterRun(rowToRun(row), params?.resolveData) as any;
+        const run = rowToRun(row);
+        return filterRun((await purgedOnRead(run)) ?? run, params?.resolveData) as any;
       },
 
       async list(params?: ListWorkflowRunsParams) {
