@@ -798,6 +798,7 @@ describe('queue.ts per-delivery gate and count ownership', () => {
     expect(redis.incr(dcKey)).toBe(2);
 
     // Stale A finishes: must not free B's gate, bump handoffs, or drop counts.
+    // (Processor order is moveToDelayed first, then this owner-gated incr.)
     expect(redis.eval(RELEASE_GATE_SCRIPT, 1, gateKey, tokenA)).toBe(0);
     expect(redis.get(gateKey)).toBe(tokenB);
     expect(redis.eval(RENEW_GATE_SCRIPT, 1, gateKey, tokenA, '30000')).toBe(0);
@@ -807,7 +808,7 @@ describe('queue.ts per-delivery gate and count ownership', () => {
     expect(redis.get(dcKey)).toBe('2');
     expect(redis.get(ownKey)).toBe(tokenB);
 
-    // B still owns the gate, can hand off once, renew, then clear counts on ack.
+    // B still owns the message after a successful delay: handoff incr, renew, clear.
     expect(redis.eval(INCR_HANDOFF_IF_OWNER_SCRIPT, 2, ownKey, hoKey, tokenB, '604800')).toBe(1);
     expect(redis.get(hoKey)).toBe('1');
     expect(redis.eval(RENEW_GATE_SCRIPT, 1, gateKey, tokenB, '30000')).toBe(1);
