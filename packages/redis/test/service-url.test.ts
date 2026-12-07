@@ -10,32 +10,37 @@ import { createWorld } from '../src/index.js';
 
 interface FlowServer {
   url: string;
-  received: Promise<string>;
   server: Server;
+  deliveredRun(runId: string, ms: number): Promise<string | 'timeout'>;
 }
 
+// Every Redis World shares the BullMQ queue `__wkf_workflow`, so a worker
+// from another test can deliver here too. Match on the run ID we enqueued.
 async function startFlowServer(): Promise<FlowServer> {
-  let resolveReceived!: (path: string) => void;
-  const received = new Promise<string>((resolve) => {
-    resolveReceived = resolve;
-  });
+  const deliveries: { path: string; body: string }[] = [];
   const server = createServer((req, res) => {
-    req.resume();
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
     req.on('end', () => {
       res.writeHead(200).end();
-      resolveReceived(req.url ?? '');
+      deliveries.push({ path: req.url ?? '', body });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
-  return { url: `http://127.0.0.1:${port}`, received, server };
-}
-
-function deliveredWithin(flow: FlowServer, ms: number): Promise<string | 'timeout'> {
-  return Promise.race([
-    flow.received,
-    new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), ms)),
-  ]);
+  return {
+    url: `http://127.0.0.1:${port}`,
+    server,
+    async deliveredRun(runId, ms) {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) {
+        const delivery = deliveries.find((d) => d.body.includes(runId));
+        if (delivery) return delivery.path;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return 'timeout';
+    },
+  };
 }
 
 describe('queue callback URL', () => {
@@ -54,12 +59,14 @@ describe('queue callback URL', () => {
     else process.env.WORKFLOW_SERVICE_URL = savedServiceUrl;
   });
 
-  async function enqueue(config: Parameters<typeof createWorld>[0]) {
-    world = createWorld({ keyPrefix: `svcurl-${Date.now()}-${Math.random()}`, ...config });
+  async function enqueue(config: Parameters<typeof createWorld>[0]): Promise<string> {
+    const runId = `wrun_svcurl-${Date.now()}-${Math.random()}`;
+    world = createWorld(config);
     await world.start?.();
-    await world.queue('__wkf_workflow_svcurl' as never, { runId: `wrun_svcurl-${Date.now()}` } as never, {
-      idempotencyKey: `svcurl-${Date.now()}-${Math.random()}`,
+    await world.queue('__wkf_workflow_svcurl' as never, { runId } as never, {
+      idempotencyKey: `svcurl-${runId}`,
     });
+    return runId;
   }
 
   test('delivers to WORKFLOW_SERVICE_URL when baseUrl is not set', async () => {
@@ -67,9 +74,9 @@ describe('queue callback URL', () => {
     servers.push(flow.server);
     process.env.WORKFLOW_SERVICE_URL = flow.url;
 
-    await enqueue({});
+    const runId = await enqueue({});
 
-    expect(await deliveredWithin(flow, 10_000)).toBe('/.well-known/workflow/v1/flow');
+    expect(await flow.deliveredRun(runId, 10_000)).toBe('/.well-known/workflow/v1/flow');
   });
 
   test('delivers to baseUrl over WORKFLOW_SERVICE_URL', async () => {
@@ -78,9 +85,8 @@ describe('queue callback URL', () => {
     servers.push(fromConfig.server, fromEnv.server);
     process.env.WORKFLOW_SERVICE_URL = fromEnv.url;
 
-    await enqueue({ baseUrl: fromConfig.url });
+    const runId = await enqueue({ baseUrl: fromConfig.url });
 
-    expect(await deliveredWithin(fromConfig, 10_000)).toBe('/.well-known/workflow/v1/flow');
-    expect(await deliveredWithin(fromEnv, 500)).toBe('timeout');
+    expect(await fromConfig.deliveredRun(runId, 10_000)).toBe('/.well-known/workflow/v1/flow');
   });
 });

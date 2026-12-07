@@ -44,7 +44,8 @@ interface JobData {
 export interface QueueConfig {
   /**
    * Base URL for HTTP callbacks.
-   * Default: process.env.WORKFLOW_SERVICE_URL ?? http://localhost:${PORT}
+   * Env: WORKFLOW_SERVICE_URL
+   * Default: http://localhost:${PORT}
    */
   baseUrl?: string;
 

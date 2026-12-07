@@ -64,7 +64,8 @@ interface RedisWorldConfig {
   idempotencyTtlMs?: number;   // Deduplication TTL (default: 60000)
 
   // Base URL for HTTP callbacks
-  // Default: process.env.WORKFLOW_SERVICE_URL ?? http://localhost:${PORT}
+  // Env: WORKFLOW_SERVICE_URL
+  // Default: http://localhost:${PORT}
   baseUrl?: string;
 
   // Streamer settings
@@ -77,7 +78,7 @@ interface RedisWorldConfig {
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORKFLOW_REDIS_URI` | Redis connection string | `redis://localhost:6379` |
-| `WORKFLOW_SERVICE_URL` | Base URL for queue callbacks | `http://localhost:{PORT}` |
+| `WORKFLOW_SERVICE_URL` | Base URL for HTTP callbacks | `http://localhost:{PORT}` |
 | `PORT` | HTTP callback port for queue workers | `3000` |
 
 ## Architecture
