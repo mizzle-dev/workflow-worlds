@@ -60,6 +60,7 @@ export function createWorld(config: StarterWorldConfig = {}): World {
     rateLimits: true,
     hookRetention: { active: true },
     hookForceClaim: true,
+    atomicStartHook: { active: true },
   } as const;
 
   debug('Initialization complete');
