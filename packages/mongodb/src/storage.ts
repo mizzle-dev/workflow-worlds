@@ -978,7 +978,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         }
 
         const { value: step, events } = await commitWith(runId, async (session) => {
-          const updated = await stepsCollection.findOneAndUpdate(
+          const before = await stepsCollection.findOneAndUpdate(
             {
               runId,
               stepId,
@@ -996,20 +996,41 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
               },
               { $unset: 'retryAfter' },
             ],
-            { returnDocument: 'after', session }
+            { returnDocument: 'before', session }
           );
-          if (updated) {
-            await ensureRunAlive(runId, session, () =>
-              stepsCollection.replaceOne(
-                { runId, stepId, status: 'running', attempt: updated.attempt },
-                stripUndefined(existing!) as StepDocument
-              )
-            );
-          }
-          return {
-            value: updated ? (cleanMongoDoc(updated) as Step) : null,
-            events: updated ? [startedBody] : [],
+          if (!before) return { value: null, events: [] };
+          const { retryAfter: _retryAfter, ...kept } = cleanMongoDoc(before) as Step;
+          const started: Step = {
+            ...kept,
+            status: 'running',
+            attempt: (kept.attempt ?? 0) + 1,
+            startedAt: kept.startedAt ?? now,
+            updatedAt: now,
           };
+          // Another delivery may have started the step since `existing` was
+          // read, so the undo takes back only this update: its attempt, and
+          // the fields it set while no later write has replaced them. When two
+          // refused deliveries undo out of order, the attempt is right but the
+          // status stays `running`; the run has ended, so nothing reads it.
+          const ours = {
+            $and: [{ $eq: ['$status', 'running'] }, { $eq: ['$attempt', started.attempt] }],
+          };
+          const restore = (field: string, value: unknown) => ({
+            $cond: [ours, value == null ? '$$REMOVE' : { $literal: value }, `$${field}`],
+          });
+          await ensureRunAlive(runId, session, () =>
+            stepsCollection.updateOne({ runId, stepId }, [
+              {
+                $set: {
+                  attempt: { $subtract: ['$attempt', 1] },
+                  status: restore('status', before.status),
+                  startedAt: restore('startedAt', before.startedAt),
+                  retryAfter: restore('retryAfter', before.retryAfter),
+                },
+              },
+            ])
+          );
+          return { value: started, events: [startedBody] };
         });
         if (!step) return stepNotUpdated(stepId);
         return finish(events[0], { step: filterStep(step, entityRD) });
