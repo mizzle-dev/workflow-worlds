@@ -53,7 +53,8 @@ await world.start();
 - **Steps**: Hash with composite key `{prefix}:steps:{runId}:{stepId}`
 - **Events**: Hash per run keyed by event ID, plus a Sorted Set scored by position (`ev:*` keys). Event IDs are `slotToEventId(position)`, and the position comes from `INCR` on `ev:seq:{runId}`.
 - **Commits**: every `events.create()` ends in one Lua script (`src/commit.ts`) that checks guards, applies the entity writes and appends the event atomically. If a guard fails, nothing is written and the caller re-reads and decides again.
-- **Hooks and waits**: Hashes indexed by run, deleted when the run reaches a terminal status
+- **Hooks and waits**: Hashes indexed by run, deleted when the run reaches a terminal status. A hook created with `tokenRetentionUntil` is kept instead: the terminal sweep sets `PEXPIREAT` on its hash, its token key and the run's hook index, so Redis releases the token at that time by the server's clock.
+- **Force claim**: a forced `hook_created` on a held token runs `decideHookCreate` (`src/hook-claim.ts`, byte-identical to the starter's) and commits the takeover in one script: the victim's hook is deleted, a live victim gets `hook_disposed{forceClaimedBy}`, and the token key names the claimer. A guard on the token key (`key_eq`) makes racing claimers form a chain.
 
 ### Queue (`queue.ts`)
 - **BullMQ** with one queue, `__wkf_workflow`. Workflow runs and step dispatches share it.
