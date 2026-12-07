@@ -51,7 +51,9 @@ export type Op =
    */
   | { o: 'drop_hooks'; idx: string; hookPrefix: string; tokenPrefix: string }
   /** Deletes every member key `${prefix}${member}` of a set, then the set. */
-  | { o: 'drop_set'; idx: string; prefix: string };
+  | { o: 'drop_set'; idx: string; prefix: string }
+  /** Runs `ops` only when `guard` holds; never refuses the commit. */
+  | { o: 'if'; guard: Guard; ops: Op[] };
 
 export interface EventAppend {
   /** INCR'd to allocate the position. */
@@ -67,12 +69,30 @@ export interface EventAppend {
   body: string;
 }
 
+export interface FencePlan {
+  /** Per-run in-band count key (`ev:ib:{runId}`). */
+  k: string;
+  /** Per-run position counter key (`ev:seq:{runId}`). */
+  seqK: string;
+  /** Expected current in-band count. */
+  expected: number;
+}
+
+export interface CommitPlan {
+  guards: Guard[];
+  ops: Op[];
+  event?: EventAppend;
+  events?: EventAppend[];
+  fence?: FencePlan;
+}
+
 export type CommitResult =
   /** `eventIds` lists the appended events' IDs, in append order. */
   | { ok: true; eventIds: string[]; eventId?: string }
-  | { ok: false; failedGuard: number };
+  | { ok: false; failedGuard: number }
+  | { ok: false; superseded: { seq: number; seqInBand: number } };
 
-const COMMIT_SCRIPT = `
+export const COMMIT_SCRIPT = `
 local plan = cjson.decode(ARGV[1])
 
 local function contains(list, value)
@@ -82,72 +102,92 @@ local function contains(list, value)
   return false
 end
 
-for i, g in ipairs(plan.guards) do
-  local ok = true
+local function checkGuard(g)
   if g.t == 'status_in' then
     local s = redis.call('HGET', g.k, 'status')
-    ok = s and contains(g.v, s)
+    return s and contains(g.v, s)
   elseif g.t == 'status_not_in' then
     local s = redis.call('HGET', g.k, 'status')
-    ok = s and not contains(g.v, s)
+    return s and not contains(g.v, s)
   elseif g.t == 'exists' then
-    ok = redis.call('EXISTS', g.k) == 1
+    return redis.call('EXISTS', g.k) == 1
   elseif g.t == 'absent' then
-    ok = redis.call('EXISTS', g.k) == 0
+    return redis.call('EXISTS', g.k) == 0
   elseif g.t == 'field_eq' then
     local value = redis.call('HGET', g.k, g.f)
     if g.v == cjson.null then
-      ok = value == false
+      return value == false
     else
-      ok = value == g.v
+      return value == g.v
     end
   elseif g.t == 'field_le' then
     local value = redis.call('HGET', g.k, g.f)
-    ok = (not value) or value == '' or value <= g.v
+    return (not value) or value == '' or value <= g.v
   end
-  if not ok then
+  return true
+end
+
+local function runOps(ops)
+  for _, op in ipairs(ops) do
+    if op.o == 'hset' then
+      if #op.fields > 0 then redis.call('HSET', op.k, unpack(op.fields)) end
+    elseif op.o == 'hdel' then
+      if #op.fields > 0 then redis.call('HDEL', op.k, unpack(op.fields)) end
+    elseif op.o == 'hsetnx' then
+      redis.call('HSETNX', op.k, op.f, op.v)
+    elseif op.o == 'hincrby' then
+      redis.call('HINCRBY', op.k, op.f, op.by)
+    elseif op.o == 'del' then
+      redis.call('DEL', op.k)
+    elseif op.o == 'set' then
+      redis.call('SET', op.k, op.v)
+    elseif op.o == 'zadd' then
+      redis.call('ZADD', op.k, op.s, op.m)
+    elseif op.o == 'zrem' then
+      redis.call('ZREM', op.k, op.m)
+    elseif op.o == 'sadd' then
+      redis.call('SADD', op.k, op.m)
+    elseif op.o == 'srem' then
+      redis.call('SREM', op.k, op.m)
+    elseif op.o == 'drop_hooks' then
+      for _, hookId in ipairs(redis.call('SMEMBERS', op.idx)) do
+        local token = redis.call('HGET', op.hookPrefix .. hookId, 'token')
+        if token then
+          local owner = redis.call('GET', op.tokenPrefix .. token)
+          if owner == hookId then redis.call('DEL', op.tokenPrefix .. token) end
+        end
+        redis.call('DEL', op.hookPrefix .. hookId)
+      end
+      redis.call('DEL', op.idx)
+    elseif op.o == 'drop_set' then
+      for _, member in ipairs(redis.call('SMEMBERS', op.idx)) do
+        redis.call('DEL', op.prefix .. member)
+      end
+      redis.call('DEL', op.idx)
+    elseif op.o == 'if' then
+      if checkGuard(op.guard) then
+        runOps(op.ops)
+      end
+    end
+  end
+end
+
+local rawFence = nil
+if plan.fence and plan.fence ~= cjson.null then
+  rawFence = redis.call('GET', plan.fence.k)
+  local cur = tonumber(rawFence or '1')
+  if cur ~= plan.fence.expected then
+    return {2, tonumber(redis.call('GET', plan.fence.seqK) or '0'), cur}
+  end
+end
+
+for i, g in ipairs(plan.guards) do
+  if not checkGuard(g) then
     return {0, i}
   end
 end
 
-for _, op in ipairs(plan.ops) do
-  if op.o == 'hset' then
-    if #op.fields > 0 then redis.call('HSET', op.k, unpack(op.fields)) end
-  elseif op.o == 'hdel' then
-    if #op.fields > 0 then redis.call('HDEL', op.k, unpack(op.fields)) end
-  elseif op.o == 'hsetnx' then
-    redis.call('HSETNX', op.k, op.f, op.v)
-  elseif op.o == 'hincrby' then
-    redis.call('HINCRBY', op.k, op.f, op.by)
-  elseif op.o == 'del' then
-    redis.call('DEL', op.k)
-  elseif op.o == 'set' then
-    redis.call('SET', op.k, op.v)
-  elseif op.o == 'zadd' then
-    redis.call('ZADD', op.k, op.s, op.m)
-  elseif op.o == 'zrem' then
-    redis.call('ZREM', op.k, op.m)
-  elseif op.o == 'sadd' then
-    redis.call('SADD', op.k, op.m)
-  elseif op.o == 'srem' then
-    redis.call('SREM', op.k, op.m)
-  elseif op.o == 'drop_hooks' then
-    for _, hookId in ipairs(redis.call('SMEMBERS', op.idx)) do
-      local token = redis.call('HGET', op.hookPrefix .. hookId, 'token')
-      if token then
-        local owner = redis.call('GET', op.tokenPrefix .. token)
-        if owner == hookId then redis.call('DEL', op.tokenPrefix .. token) end
-      end
-      redis.call('DEL', op.hookPrefix .. hookId)
-    end
-    redis.call('DEL', op.idx)
-  elseif op.o == 'drop_set' then
-    for _, member in ipairs(redis.call('SMEMBERS', op.idx)) do
-      redis.call('DEL', op.prefix .. member)
-    end
-    redis.call('DEL', op.idx)
-  end
-end
+runOps(plan.ops)
 
 local reply = {1}
 for _, ev in ipairs(plan.events) do
@@ -160,6 +200,14 @@ for _, ev in ipairs(plan.events) do
   end
   table.insert(reply, eventId)
 end
+
+if plan.fence and plan.fence ~= cjson.null and #plan.events > 0 then
+  if not rawFence then
+    redis.call('SET', plan.fence.k, '1')
+  end
+  redis.call('INCRBY', plan.fence.k, #plan.events)
+end
+
 return reply
 `;
 
@@ -167,20 +215,39 @@ return reply
  * Runs one guarded commit. `events` are appended in order, each at the next
  * position, so several events written by one create stay contiguous.
  * `failedGuard` is the 1-based index of the first guard that did not hold.
+ * When `fence` is set, the fence is checked before any guard or write and
+ * returns `superseded` on mismatch without writing or allocating anything.
  */
 export async function commit(
   redis: Redis,
-  plan: { guards: Guard[]; ops: Op[]; event?: EventAppend; events?: EventAppend[] }
+  plan: CommitPlan
 ): Promise<CommitResult> {
   const events = [...(plan.events ?? []), ...(plan.event ? [plan.event] : [])];
+  const encoded: Record<string, unknown> = {
+    guards: plan.guards,
+    ops: plan.ops,
+    events,
+  };
+  if (plan.fence) {
+    encoded.fence = plan.fence;
+  }
   const reply = (await redis.eval(
     COMMIT_SCRIPT,
     0,
-    JSON.stringify({ guards: plan.guards, ops: plan.ops, events })
+    JSON.stringify(encoded)
   )) as (number | string)[];
   if (reply[0] === 1) {
     const eventIds = reply.slice(1) as string[];
     return { ok: true, eventIds, eventId: eventIds[eventIds.length - 1] };
+  }
+  if (reply[0] === 2) {
+    return {
+      ok: false,
+      superseded: {
+        seq: Number(reply[1] ?? 0),
+        seqInBand: Number(reply[2] ?? 0),
+      },
+    };
   }
   return { ok: false, failedGuard: Number(reply[1] ?? 0) };
 }
