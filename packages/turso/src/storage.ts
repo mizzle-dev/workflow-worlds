@@ -903,8 +903,9 @@ export function createStorage(config: StorageConfig): Storage {
       async () => {
         let runRow = await getRunRow(runId);
 
-        // Resilient start: a run_started for a run whose run_created never landed
-        // carries what it takes to create the run here.
+        // Resilient start: a run_started for a run whose run_created never
+        // landed carries what it takes to create the run here. Create and
+        // start in one fenced batch so a 412 cannot leave run_created behind.
         if (data.eventType === 'run_started' && !runRow && data.eventData) {
           const startData = data.eventData;
           if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
@@ -914,47 +915,104 @@ export function createStorage(config: StorageConfig): Storage {
               Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
               { allowReservedAttributes: startData.allowReservedAttributes === true }
             );
-            const fencedAtCreation = isFencedRunModel(runModel(specVersion));
-            await writeBatch([
-              {
-                sql: `INSERT OR IGNORE INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, spec_version, created_at, updated_at)
-                      VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
-                args: [
-                  runId,
-                  startData.deploymentId,
-                  startData.workflowName,
-                  encodeCbor(startData.input),
-                  encodeCbor(startData.executionContext),
-                  encodeCbor(startData.attributes ?? {}),
-                  specVersion,
-                  nowStr,
-                  nowStr,
-                ],
+            const model = runModel(specVersion);
+            if (requiresNewerWorld(specVersion)) {
+              throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+            }
+            const fencedAtCreation = isFencedRunModel(model);
+            const fence9 = fenceFor(model, fence);
+            const at = eventTime(fence9, params, now);
+            const atStr = at.toISOString();
+            const batchFence = fence9.kind === 'in-band' ? { runId, fence: fence9 } : undefined;
+            const createdPayload = {
+              eventData: {
+                deploymentId: startData.deploymentId,
+                workflowName: startData.workflowName,
+                input: startData.input,
+                executionContext: startData.executionContext,
+                attributes: startData.attributes,
+                allowReservedAttributes: startData.allowReservedAttributes,
+                encryptionPublicKey: startData.encryptionPublicKey,
               },
-              appendEventStatement({
-                runId,
-                eventId: slotToEventId(FIRST_EVENT_SLOT),
-                eventType: 'run_created',
-                payload: {
-                  eventData: {
-                    deploymentId: startData.deploymentId,
-                    workflowName: startData.workflowName,
-                    input: startData.input,
-                    executionContext: startData.executionContext,
-                    attributes: startData.attributes,
-                    allowReservedAttributes: startData.allowReservedAttributes,
-                    encryptionPublicKey: startData.encryptionPublicKey,
-                  },
+            };
+            const results = await writeBatch(
+              [
+                {
+                  sql: `INSERT OR IGNORE INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, spec_version, created_at, updated_at)
+                        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
+                  args: [
+                    runId,
+                    startData.deploymentId,
+                    startData.workflowName,
+                    encodeCbor(startData.input),
+                    encodeCbor(startData.executionContext),
+                    encodeCbor(startData.attributes ?? {}),
+                    specVersion,
+                    nowStr,
+                    nowStr,
+                  ],
                 },
-                specVersion,
-                createdAt: nowStr,
-                inBand: false,
-                inBandAtCreation: fencedAtCreation ? true : undefined,
-                fencedRun: fencedAtCreation,
-                guard: 'changed',
-              }),
-            ]);
-            runRow = await getRunRow(runId);
+                appendEventStatement({
+                  runId,
+                  eventId: slotToEventId(FIRST_EVENT_SLOT),
+                  eventType: 'run_created',
+                  payload: createdPayload,
+                  specVersion,
+                  createdAt: atStr,
+                  inBand: false,
+                  inBandAtCreation: fencedAtCreation ? true : undefined,
+                  fencedRun: fencedAtCreation,
+                  guard: 'changed',
+                }),
+                {
+                  sql: `UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
+                        WHERE run_id = ? AND status = 'pending'`,
+                  args: [atStr, atStr, runId],
+                },
+                appendEventStatement({
+                  runId,
+                  eventType: 'run_started',
+                  payload: { eventData: undefined },
+                  specVersion,
+                  createdAt: atStr,
+                  inBand: fence9.kind === 'in-band',
+                  fencedRun: fencedAtCreation,
+                  guard: 'changed',
+                }),
+              ],
+              batchFence
+            );
+            const run = rowToRun((await getRunRow(runId))!);
+            const startedRow = results[3]?.rows[0];
+            if (!startedRow) {
+              // Lost the create/start race: another writer finished first.
+              if (isTerminalWorkflowRunStatus(run.status)) {
+                throw new RunExpiredError(
+                  `Workflow run "${runId}" is already in terminal state "${run.status}"`,
+                  runId,
+                  run.status
+                );
+              }
+              return {
+                run: filterRun(run, entityResolveData(resolveData)),
+                allocated: 0,
+              } as EventResult;
+            }
+            const event = rowToEvent(startedRow);
+            const skipped = await reportSkipped(
+              runId,
+              event.eventId,
+              params?.eventCount,
+              resolveData
+            );
+            // Creation is synthesized for the missing run; allocated counts
+            // only the run_started this request appended (matches starter).
+            return {
+              event: filterEvent(event, resolveData),
+              run: filterRun(run, entityResolveData(resolveData)),
+              allocated: 1,
+              ...(skipped ?? {}),
+            } as EventResult;
           }
         }
 

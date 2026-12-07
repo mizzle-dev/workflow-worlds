@@ -239,21 +239,6 @@ export async function createQueue(options: {
         }
       };
 
-      const clearCountsIfOwner = async () => {
-        await client
-          .eval(
-            CLEAR_COUNTS_IF_OWNER_SCRIPT,
-            3,
-            ownerKey(jobId),
-            deliveryCountKey(jobId),
-            handoffCountKey(jobId),
-            deliveryToken
-          )
-          .catch((err) => {
-            debug(`Count cleanup failed for job ${jobId}:`, err);
-          });
-      };
-
       // Per-run gate for spec 9 orchestrator messages, acquired before counting delivery.
       if (gateRunId !== undefined) {
         const gKey = gateKey(gateRunId);
@@ -333,7 +318,9 @@ export async function createQueue(options: {
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
-          await clearCountsIfOwner();
+          // Do not clear delivery counts here. BullMQ only records completion
+          // after this processor returns; clearing first let a crash before
+          // that record redeliver with attempt 1. Cleanup runs on `completed`.
           return;
         }
 
@@ -526,15 +513,25 @@ export async function createQueue(options: {
       },
     });
 
+    const clearJobCounts = (jobId: string) => {
+      void getRedisClient()
+        .then((client) =>
+          client.del(deliveryCountKey(jobId), handoffCountKey(jobId), ownerKey(jobId))
+        )
+        .catch((err) => debug('Failed to clean up job counts:', err));
+    };
+
+    // Counts stay until BullMQ has accepted the terminal outcome. Clearing
+    // earlier let a crash after ack wipe counters before completion landed.
+    workflowWorker.on('completed', (job) => {
+      if (job?.id) clearJobCounts(job.id);
+    });
+
     workflowWorker.on('failed', (job) => {
       // Final failure: no further deliveries. Drop leftover counters and the
       // owner marker. A stale in-flight delivery cannot revive the job.
       if (job?.id && typeof job.finishedOn === 'number') {
-        void getRedisClient()
-          .then((client) =>
-            client.del(deliveryCountKey(job.id!), handoffCountKey(job.id!), ownerKey(job.id!))
-          )
-          .catch((err) => debug('Failed to clean up job counts:', err));
+        clearJobCounts(job.id);
       }
     });
 
