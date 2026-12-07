@@ -17,6 +17,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
+  IN_BAND_SEQ_AT_RUN_CREATION,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   isLegacySpecVersion,
@@ -79,6 +80,24 @@ export function isFencedRunModel(model: RunModel): boolean {
 
 export function fenceFor(model: RunModel, fence: Fence): Fence {
   return isFencedRunModel(model) ? fence : OUT_OF_BAND;
+}
+
+/**
+ * A resilient `run_started` creates the run it starts, and that creation
+ * counts as `IN_BAND_SEQ_AT_RUN_CREATION`. An in-band start expecting any
+ * other count is stale, so it is refused before the creation commits and the
+ * refusal writes nothing.
+ */
+export function resilientStartRefusal(
+  runId: string,
+  specVersion: number,
+  fence: Fence
+): InBandSupersededError | undefined {
+  const fenced = fenceFor(runModel(specVersion), fence);
+  if (fenced.kind !== 'in-band' || fenced.expectedSeqInBand === IN_BAND_SEQ_AT_RUN_CREATION) {
+    return undefined;
+  }
+  return supersededError(runId, fenced.expectedSeqInBand, { seq: 0, seqInBand: 0 });
 }
 
 /** An in-band write's `occurredAt` is stored as its `createdAt`; any other write gets the World's clock. */

@@ -16,6 +16,7 @@ import {
   EntityConflictError,
   InBandSupersededError,
   RunExpiredError,
+  WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import {
@@ -29,6 +30,7 @@ import {
   type Storage,
   type ValidQueueName,
 } from '@workflow/world';
+import { ulidNow } from './storage-compat.js';
 
 const SPEC9 = SPEC_VERSION_SINGLE_ORCHESTRATOR;
 const SPEC8 = 8;
@@ -241,6 +243,48 @@ export function fenceFirstTests(options: Spec9StorageTestOptions) {
 
       expect(InBandSupersededError.is(error)).toBe(true);
       expect(error.status).toBe(412);
+    });
+
+    test('stale in-band resilient run_started gets 412 and creates neither the run nor an event', async () => {
+      const runId = `wrun_${ulidNow()}`;
+      const start = {
+        eventType: 'run_started' as const,
+        specVersion: SPEC9,
+        eventData: {
+          deploymentId: 'dpl_spec9_contract',
+          workflowName: 'fence-first-resilient-start',
+          input: new Uint8Array([1]),
+        },
+      };
+
+      const error = await storage.events
+        .create(runId, start, {
+          inBand: true,
+          expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1,
+        })
+        .catch((err) => err);
+      expect(InBandSupersededError.is(error)).toBe(true);
+      expect(error.status).toBe(412);
+      const missing = await storage.runs.get(runId).catch((err) => err);
+      expect(WorkflowRunNotFoundError.is(missing)).toBe(true);
+      expect(await listAll(storage, runId)).toEqual([]);
+
+      // The count a creation starts from still creates and starts the run.
+      const created = await storage.events.create(runId, start, {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+      });
+      expect(created.allocated).toBe(1);
+      expect(created.run?.status).toBe('running');
+      const repeated = await storage.events.create(runId, start, {
+        inBand: true,
+        expectedSeqInBand: IN_BAND_SEQ_AT_RUN_CREATION + 1,
+      });
+      expect(repeated.allocated).toBe(0);
+      expect((await listAll(storage, runId)).map((event) => event.eventType)).toEqual([
+        'run_created',
+        'run_started',
+      ]);
     });
   });
 }

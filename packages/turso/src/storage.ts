@@ -69,6 +69,7 @@ import {
   isStepOrWaitEvent,
   parseFence,
   refuseStaleFirst,
+  resilientStartRefusal,
   runModel,
   SPEC9_NEEDS_LIVE_RUN,
   spec9AppendRefusal,
@@ -809,6 +810,8 @@ export function createStorage(config: StorageConfig): Storage {
         if (data.eventType === 'run_started' && !runRow && data.eventData) {
           const startData = data.eventData;
           if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+            const refusal = resilientStartRefusal(runId, specVersion, fence);
+            if (refusal) throw refusal;
             validateAttributeChanges(
               Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
               { allowReservedAttributes: startData.allowReservedAttributes === true }

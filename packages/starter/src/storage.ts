@@ -72,6 +72,7 @@ import {
   isStepOrWaitEvent,
   parseFence,
   refuseStaleFirst,
+  resilientStartRefusal,
   runModel,
   spec9AppendRefusal,
   supersededError,
@@ -521,6 +522,8 @@ export function createStorage(): Storage {
         if (data.eventType === 'run_started' && !store.runs.has(runId) && data.eventData) {
           const startData = data.eventData;
           if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+            const refusal = resilientStartRefusal(runId, specVersion, fence);
+            if (refusal) throw refusal;
             createRun(
               runId,
               {

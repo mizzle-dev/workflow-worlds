@@ -78,6 +78,7 @@ import {
   isStepOrWaitEvent,
   parseFence,
   refuseStaleFirst,
+  resilientStartRefusal,
   runModel,
   SPEC9_NEEDS_LIVE_RUN,
   spec9AppendRefusal,
@@ -926,6 +927,8 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     if (data.eventType === 'run_started' && !currentRun && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+        const refusal = resilientStartRefusal(runId, specVersion, fence);
+        if (refusal) throw refusal;
         try {
           await createRunEvent(
             runId,

@@ -1,5 +1,22 @@
 import { SPEC_VERSION_CURRENT, type Event, type Hook, type Storage, type Step, type WorkflowRun } from '@workflow/world';
 
+const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+/** A ULID for the current instant, which is what the runtime mints for run IDs. */
+export function ulidNow(): string {
+  let time = Date.now();
+  let timePart = '';
+  for (let i = 0; i < 10; i++) {
+    timePart = CROCKFORD[time % 32] + timePart;
+    time = Math.floor(time / 32);
+  }
+  let randomPart = '';
+  for (let i = 0; i < 16; i++) {
+    randomPart += CROCKFORD[Math.floor(Math.random() * 32)];
+  }
+  return timePart + randomPart;
+}
+
 export interface CreateRunInput {
   deploymentId: string;
   workflowName: string;

@@ -31,6 +31,7 @@ import {
   createRun,
   createStep,
   retryStep,
+  ulidNow,
 } from './storage-compat.js';
 
 export interface EventSourcingTestOptions {
@@ -77,23 +78,6 @@ async function expectErrorType(
   if (messagePattern) {
     expect((thrown as { message?: string }).message ?? String(thrown)).toMatch(messagePattern);
   }
-}
-
-const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-
-/** A ULID for the current instant, which is what the runtime mints for run IDs. */
-function ulidNow(): string {
-  let time = Date.now();
-  let timePart = '';
-  for (let i = 0; i < 10; i++) {
-    timePart = CROCKFORD[time % 32] + timePart;
-    time = Math.floor(time / 32);
-  }
-  let randomPart = '';
-  for (let i = 0; i < 16; i++) {
-    randomPart += CROCKFORD[Math.floor(Math.random() * 32)];
-  }
-  return timePart + randomPart;
 }
 
 async function createRunWithSpecVersion(
