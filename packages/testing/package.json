@@ -31,7 +31,8 @@
   "dependencies": {
     "@workflow/errors": "5.2.1",
     "@workflow/utils": "5.1.1",
-    "@workflow/world": "5.4.1"
+    "@workflow/world": "5.4.1",
+    "ulid": "^2.4.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

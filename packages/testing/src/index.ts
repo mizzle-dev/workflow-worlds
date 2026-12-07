@@ -76,3 +76,5 @@ export type { RateLimitTestOptions } from './rate-limits.js';
 
 export { hookCapabilityTests } from './hook-capabilities.js';
 export type { HookCapabilityTestOptions } from './hook-capabilities.js';
+export { atomicStartHookTests } from './atomic-start-hook.js';
+export type { AtomicStartHookTestOptions } from './atomic-start-hook.js';
