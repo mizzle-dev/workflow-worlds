@@ -12,61 +12,70 @@ import {
   spec9EventRulesTests,
   spec9QueueTests,
 } from '@workflow-worlds/testing';
-import { createWorld } from '../dist/index.js';
+import { createWorld, declaresInBandFence } from '../dist/index.js';
 import { createQueue } from '../dist/queue.js';
 import { createStorage } from '../dist/storage.js';
 
-const conformanceDbName = `test-fence-conformance-${Date.now()}`;
-let clientA: MongoClient;
-let clientB: MongoClient;
-let storageA: Storage;
-let storageB: Storage;
+// Run storage fence suites when using a replica set (or local testcontainers, which
+// starts a single-node replica set in setup.ts). On a standalone server, skip the
+// transaction-only fence storage suites while still exercising spec 9 queue rules.
+const runFenceStorageTests =
+  !process.env.WORKFLOW_MONGODB_URI ||
+  declaresInBandFence({}, process.env.WORKFLOW_MONGODB_URI);
 
-beforeAll(async () => {
-  const uri = process.env.WORKFLOW_MONGODB_URI!;
-  clientA = new MongoClient(uri);
-  clientB = new MongoClient(uri);
-  await Promise.all([clientA.connect(), clientB.connect()]);
+if (runFenceStorageTests) {
+  const conformanceDbName = `test-fence-conformance-${Date.now()}`;
+  let clientA: MongoClient;
+  let clientB: MongoClient;
+  let storageA: Storage;
+  let storageB: Storage;
 
-  const [a, b] = await Promise.all([
-    createStorage({ client: clientA, databaseName: conformanceDbName }),
-    createStorage({ client: clientB, databaseName: conformanceDbName }),
-  ]);
-  storageA = a.storage;
-  storageB = b.storage;
-});
+  beforeAll(async () => {
+    const uri = process.env.WORKFLOW_MONGODB_URI!;
+    clientA = new MongoClient(uri);
+    clientB = new MongoClient(uri);
+    await Promise.all([clientA.connect(), clientB.connect()]);
 
-afterAll(async () => {
-  await clientA?.db(conformanceDbName).dropDatabase().catch(() => {});
-  await Promise.all([clientA?.close(), clientB?.close()]);
-});
+    const [a, b] = await Promise.all([
+      createStorage({ client: clientA, databaseName: conformanceDbName }),
+      createStorage({ client: clientB, databaseName: conformanceDbName }),
+    ]);
+    storageA = a.storage;
+    storageB = b.storage;
+  });
 
-inBandFenceConformance({
-  name: 'mongodb',
-  events: () => storageA.events,
-  secondEvents: () => storageB.events,
-  capabilities: () => createWorld({ mongoUrl: process.env.WORKFLOW_MONGODB_URI }).capabilities,
-  newRunId: () => null,
-  atRunCreation: IN_BAND_SEQ_AT_RUN_CREATION,
-});
+  afterAll(async () => {
+    await clientA?.db(conformanceDbName).dropDatabase().catch(() => {});
+    await Promise.all([clientA?.close(), clientB?.close()]);
+  });
 
-const storageFactory = async () => {
-  const dbName = `test-spec9-contract-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const client = new MongoClient(process.env.WORKFLOW_MONGODB_URI!);
-  await client.connect();
-  const { storage } = await createStorage({ client, databaseName: dbName });
-  return {
-    storage,
-    cleanup: async () => {
-      await client.db(dbName).dropDatabase().catch(() => {});
-      await client.close();
-    },
+  inBandFenceConformance({
+    name: 'mongodb',
+    events: () => storageA.events,
+    secondEvents: () => storageB.events,
+    capabilities: () => createWorld({ mongoUrl: process.env.WORKFLOW_MONGODB_URI }).capabilities,
+    newRunId: () => null,
+    atRunCreation: IN_BAND_SEQ_AT_RUN_CREATION,
+  });
+
+  const storageFactory = async () => {
+    const dbName = `test-spec9-contract-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const client = new MongoClient(process.env.WORKFLOW_MONGODB_URI!);
+    await client.connect();
+    const { storage } = await createStorage({ client, databaseName: dbName });
+    return {
+      storage,
+      cleanup: async () => {
+        await client.db(dbName).dropDatabase().catch(() => {});
+        await client.close();
+      },
+    };
   };
-};
 
-fenceFirstTests({ createStorage: storageFactory });
-spec9EventRulesTests({ createStorage: storageFactory });
-snapshotOrderTests({ createStorage: storageFactory });
+  fenceFirstTests({ createStorage: storageFactory });
+  spec9EventRulesTests({ createStorage: storageFactory });
+  snapshotOrderTests({ createStorage: storageFactory });
+}
 
 spec9QueueTests({
   createQueue: async (baseUrl) => {

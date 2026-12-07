@@ -7,9 +7,23 @@
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll } from 'vitest';
 import { createTestSuite } from '@workflow/world-testing';
 
-process.env.WORKFLOW_SPEC_VERSION = '8';
+let previousSpecVersion: string | undefined;
+
+beforeAll(() => {
+  previousSpecVersion = process.env.WORKFLOW_SPEC_VERSION;
+  process.env.WORKFLOW_SPEC_VERSION = '8';
+});
+
+afterAll(() => {
+  if (previousSpecVersion === undefined) {
+    delete process.env.WORKFLOW_SPEC_VERSION;
+  } else {
+    process.env.WORKFLOW_SPEC_VERSION = previousSpecVersion;
+  }
+});
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const worldPath = join(__dirname, '..', 'dist', 'index.js');
