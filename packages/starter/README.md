@@ -111,8 +111,20 @@ interface StarterWorldConfig {
   // Port for HTTP callbacks
   // Default: process.env.PORT ?? 3000
   port?: number;
+
+  // Shared secret that authenticates queue deliveries (32+ characters)
+  // Env: WORKFLOW_QUEUE_AUTH_SECRET
+  queueAuthSecret?: string;
 }
 ```
+
+## Queue Authentication
+
+The starter declares `queueAuthMode: 'loopback'`. The app's flow route (`/.well-known/workflow/v1/flow`) answers 401 to any delivery that does not carry the app's queue key in the `x-workflow-auth` header.
+
+The key comes from `queueAuthSecret` in the config, then from the `WORKFLOW_QUEUE_AUTH_SECRET` environment variable (at least 32 characters). If neither is set, the starter generates a key and keeps it in memory. That works because its queue delivers only from the app's own process.
+
+When you replace the queue with a backend that workers in other processes use, store the generated key in that backend. Change the `store` callback passed to `createQueueAuth()` in `src/queue.ts`. The callback must return the key already stored, or store its candidate when there is none, so every process gets the same key. The Turso, MongoDB and Redis Worlds show this for a table, a collection and a key.
 
 ## Usage with Workflow DevKit
 

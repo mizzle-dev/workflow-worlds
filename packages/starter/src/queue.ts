@@ -18,6 +18,7 @@ import {
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { z } from 'zod';
+import { createQueueAuth, type QueueAuthConfig } from './queue-auth.js';
 import { debug, parseQueueMessage, stringifyQueueMessage } from './utils.js';
 
 const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
@@ -29,7 +30,7 @@ const generateUlid = monotonicFactory();
  *
  * TODO: Add your queue-specific configuration options.
  */
-export interface QueueConfig {
+export interface QueueConfig extends QueueAuthConfig {
   /**
    * Base URL for HTTP callbacks.
    * Default: http://localhost:3000
@@ -77,11 +78,21 @@ interface BufferedMessage {
 export function createQueue(config: QueueConfig = {}): {
   queue: Queue;
   start: () => Promise<void>;
+  close: () => void;
 } {
   debug('Creating queue with config:', {
     baseUrl: config.baseUrl ?? 'default',
     concurrency: config.concurrency ?? 20,
   });
+
+  // Messages live in this process, so the key does too.
+  // TODO: Store the key where every process that sends deliveries reads it.
+  let storedKey: string | undefined;
+  const auth = createQueueAuth(
+    `starter:${generateUlid()}`,
+    config,
+    async (candidate) => (storedKey ??= candidate)
+  );
 
   // Track recently queued idempotency keys with their results.
   // Uses a short TTL to deduplicate concurrent duplicate messages
@@ -154,10 +165,12 @@ export function createQueue(config: QueueConfig = {}): {
                 'x-vqs-queue-name': msg.queueName,
                 'x-vqs-message-id': msg.messageId,
                 'x-vqs-message-attempt': String(attempt),
+                ...(await auth.headers()),
               },
               body: msg.serialized,
             }
           );
+          await auth.onResponse(response);
 
           if (response.ok) {
             return; // Success
@@ -200,6 +213,8 @@ export function createQueue(config: QueueConfig = {}): {
   }
 
   const queue: Queue = {
+    queueAuthMode: 'loopback',
+
     /**
      * Returns a unique identifier for this deployment.
      *
@@ -373,5 +388,5 @@ export function createQueue(config: QueueConfig = {}): {
     messageBuffer.length = 0;
   }
 
-  return { queue, start };
+  return { queue, start, close: auth.close };
 }

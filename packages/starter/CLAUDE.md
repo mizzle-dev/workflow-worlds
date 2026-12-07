@@ -28,7 +28,7 @@ Replace each file incrementally, testing after each:
 - Keep chunk ordering with `chnk_` ULIDs
 
 ## Test Suite
-`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` (11 suites; `inBandFence` and `queueAuth` skip because the starter does not declare them). The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests` for positional event IDs. Every test that is not skipped must pass.
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` (11 suites; `inBandFence` skips because the starter does not declare it, and 7 of the 10 `queueAuth` tests run only against world-local). The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests` for positional event IDs. Every test that is not skipped must pass.
 
 ## Key Files
 

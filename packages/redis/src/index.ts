@@ -9,7 +9,8 @@ import { globalSingleton } from '@workflow/utils';
 import { mintedSpecVersion, type Storage, type World } from '@workflow/world';
 import { Redis } from 'ioredis';
 import type { Redis as RedisClient } from 'ioredis';
-import { createQueue, type QueueConfig } from './queue.js';
+import { createQueue, storeQueueAuthKey, type QueueConfig } from './queue.js';
+import { createQueueAuth } from './queue-auth.js';
 import { createStorage, type RedisStorageConfig } from './storage.js';
 import { createStreamer, type StreamerConfig } from './streamer.js';
 import { debug } from './utils.js';
@@ -84,6 +85,15 @@ export function createWorld(config: RedisWorldConfig = {}): World {
     keyPrefix: config.keyPrefix ?? 'workflow',
   });
 
+  const keyPrefix = config.keyPrefix ?? 'workflow';
+
+  // Registered now, not on first use: this process's flow route checks
+  // deliveries before anything else touches Redis.
+  const queueAuth = createQueueAuth(`redis:${redisUrl}/${keyPrefix}`, config, async (candidate) => {
+    await ensureInitialized();
+    return storeQueueAuthKey(client, keyPrefix, candidate);
+  });
+
   // Track initialization
   let initPromise: Promise<{
     storage: Awaited<ReturnType<typeof createStorage>>['storage'];
@@ -113,6 +123,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           createQueue({
             redisUrl,
             config,
+            auth: queueAuth,
           }),
           createStreamer({ redis: client, config }),
         ]);
@@ -175,6 +186,8 @@ export function createWorld(config: RedisWorldConfig = {}): World {
     // =========================================================================
     // QUEUE
     // =========================================================================
+    queueAuthMode: 'loopback',
+
     async getDeploymentId() {
       const { queue } = await ensureInitialized();
       return queue.getDeploymentId();
@@ -227,6 +240,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
      * shared process-wide and stays open for other World instances.
      */
     async close(): Promise<void> {
+      queueAuth.close();
       if (!initPromise) return;
       const { closeQueue, closeStreamer } = await initPromise;
       await Promise.all([closeQueue(), closeStreamer()]);

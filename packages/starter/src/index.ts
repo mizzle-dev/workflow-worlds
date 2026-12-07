@@ -48,7 +48,7 @@ export function createWorld(config: StarterWorldConfig = {}): World {
   debug('Creating world with config:', config);
 
   const storage = createStorage();
-  const { queue, start: startQueue } = createQueue(config);
+  const { queue, start: startQueue, close: closeQueue } = createQueue(config);
   const streamer = createStreamer(config);
 
   debug('Initialization complete');
@@ -78,6 +78,10 @@ export function createWorld(config: StarterWorldConfig = {}): World {
      */
     async start(): Promise<void> {
       await startQueue();
+    },
+
+    async close(): Promise<void> {
+      closeQueue();
     },
   };
 }

@@ -215,8 +215,8 @@ export const debug = createDebugLogger('{your-world}-world');
 
 ## Test Suites
 
-`createTestSuite()` from `@workflow/world-testing` runs 11 end-to-end suites: `addition`, `eventIds`, `idempotency`, `inBandFence`, `hooks`, `nullByte`, `queueAuth`, `errors`, `inlineExecution`, `lineage` and `resolveData`. The `inBandFence` and `queueAuth` tests skip unless the World declares those capabilities. None of the Worlds here declares them.
+`createTestSuite()` from `@workflow/world-testing` runs 11 end-to-end suites: `addition`, `eventIds`, `idempotency`, `inBandFence`, `hooks`, `nullByte`, `queueAuth`, `errors`, `inlineExecution`, `lineage` and `resolveData`. The `inBandFence` tests skip unless the World declares the fence, and none here does. Every World here declares `queueAuthMode: 'loopback'`, so 3 `queueAuth` tests run; the other 7 run only against world-local.
 
-`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests` and `streamerTests`. See `packages/starter/test/` for how each is wired.
+`@workflow-worlds/testing` adds contract tests that call the World directly: `eventSourcingTests`, `slotIdentityTests`, `hookCleanupTests`, `outputPreservationTests`, `serializationTests`, `queueTests`, `queueAuthTests` and `streamerTests`. See `packages/starter/test/` for how each is wired.
 
 Every test that is not skipped must pass before an implementation is complete.

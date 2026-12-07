@@ -1,0 +1,152 @@
+/**
+ * Queue Auth Contract Tests
+ *
+ * `createTestSuite()` covers a forged delivery to one app process. These
+ * tests cover what it runs only against world-local: queue workers in other
+ * processes, which share the app's key through the World's backend or a
+ * shared secret. Each worker is a real child process that creates the World,
+ * queues a message and starts its queue; the app side is a World in this
+ * process, checked with `verifyQueueAuthKey`, the function the runtime's flow
+ * route calls.
+ */
+
+import { type ChildProcess, spawn } from 'node:child_process';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { QUEUE_AUTH_HEADER, verifyQueueAuthKey } from '@workflow/utils';
+import type { World } from '@workflow/world';
+import { afterEach, describe, expect, it } from 'vitest';
+
+export interface QueueAuthTestOptions {
+  /** Absolute path to the built World module (default export `createWorld`). */
+  worldPath: string;
+  /**
+   * Whether processes on one backend share a stored key. False for an
+   * in-memory World, whose processes share nothing but a configured secret.
+   */
+  sharesStoredKey: boolean;
+}
+
+const SECRET = 'queue-auth-test-secret-0123456789abcdef';
+const OTHER_SECRET = 'queue-auth-test-other-secret-0123456789';
+
+const WORKER = `
+const { default: createWorld } = await import(process.env.QUEUE_AUTH_WORLD_PATH);
+const world = createWorld({ baseUrl: process.env.QUEUE_AUTH_BASE_URL });
+await world.queue(process.env.QUEUE_AUTH_QUEUE_NAME, { queueAuthTest: true });
+await world.start?.();
+`;
+
+interface Delivery {
+  queueName: string;
+  accepted: boolean;
+}
+
+export function queueAuthTests(options: QueueAuthTestOptions): void {
+  describe('Queue Auth', () => {
+    const cleanups: Array<() => Promise<unknown> | unknown> = [];
+
+    afterEach(async () => {
+      for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+    });
+
+    async function createApp(config: Record<string, unknown> = {}): Promise<World> {
+      const { default: createWorld } = await import(options.worldPath);
+      const world = createWorld(config) as World;
+      cleanups.push(() => world.close?.());
+      return world;
+    }
+
+    /** The app's flow route, as far as the key check goes. */
+    async function startReceiver(): Promise<{ baseUrl: string; deliveries: Delivery[] }> {
+      const deliveries: Delivery[] = [];
+      const server: Server = createServer(async (req, res) => {
+        const key = req.headers[QUEUE_AUTH_HEADER];
+        deliveries.push({
+          queueName: String(req.headers['x-vqs-queue-name']),
+          accepted: await verifyQueueAuthKey(typeof key === 'string' ? key : undefined),
+        });
+        req.resume();
+        // Always 200, so no message is left behind for a later test's queue.
+        res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+      });
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+      cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+      const { port } = server.address() as AddressInfo;
+      return { baseUrl: `http://127.0.0.1:${port}`, deliveries };
+    }
+
+    function startWorker(baseUrl: string, queueName: string, env: Record<string, string> = {}): ChildProcess {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', WORKER], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: {
+          ...process.env,
+          ...env,
+          QUEUE_AUTH_WORLD_PATH: options.worldPath,
+          QUEUE_AUTH_BASE_URL: baseUrl,
+          QUEUE_AUTH_QUEUE_NAME: queueName,
+        },
+      });
+      cleanups.push(() => child.kill('SIGKILL'));
+      return child;
+    }
+
+    async function firstDelivery(deliveries: Delivery[], queueName: string): Promise<Delivery> {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const delivery = deliveries.find((d) => d.queueName === queueName);
+        if (delivery) return delivery;
+        if (Date.now() > deadline) throw new Error(`No delivery on ${queueName}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+
+    const queueName = (label: string) =>
+      `__wkf_workflow_queueauth${label}${Date.now().toString(36)}`;
+
+    it.skipIf(!options.sharesStoredKey)(
+      'the app accepts deliveries from workers in other processes that share no secret',
+      async () => {
+        const previous = process.env.WORKFLOW_QUEUE_AUTH_SECRET;
+        delete process.env.WORKFLOW_QUEUE_AUTH_SECRET;
+        cleanups.push(() => {
+          if (previous !== undefined) process.env.WORKFLOW_QUEUE_AUTH_SECRET = previous;
+        });
+        // The app has not touched the backend when the first delivery arrives.
+        await createApp();
+        const { baseUrl, deliveries } = await startReceiver();
+        const names = [queueName('a'), queueName('b')];
+        for (const name of names) startWorker(baseUrl, name);
+
+        for (const name of names) {
+          expect(await firstDelivery(deliveries, name)).toEqual({ queueName: name, accepted: true });
+        }
+        expect(await verifyQueueAuthKey('A'.repeat(43))).toBe(false);
+        expect(await verifyQueueAuthKey(undefined)).toBe(false);
+      },
+      60_000
+    );
+
+    it('the app accepts a worker holding its secret and refuses one holding another', async () => {
+      await createApp({ queueAuthSecret: SECRET });
+      const { baseUrl, deliveries } = await startReceiver();
+      const same = queueName('same');
+      const other = queueName('other');
+      // One at a time: workers on one backend deliver each other's messages.
+      const worker = startWorker(baseUrl, same, { WORKFLOW_QUEUE_AUTH_SECRET: SECRET });
+      expect(await firstDelivery(deliveries, same)).toEqual({ queueName: same, accepted: true });
+      if (worker.exitCode === null && worker.signalCode === null) {
+        const exited = new Promise((resolve) => worker.once('exit', resolve));
+        worker.kill('SIGKILL');
+        await exited;
+      }
+
+      startWorker(baseUrl, other, { WORKFLOW_QUEUE_AUTH_SECRET: OTHER_SECRET });
+      expect(await firstDelivery(deliveries, other)).toEqual({ queueName: other, accepted: false });
+    }, 60_000);
+
+    it('refuses a secret shorter than 32 characters', async () => {
+      await expect(createApp({ queueAuthSecret: 'too-short' })).rejects.toThrow(/at least 32/);
+    });
+  });
+}

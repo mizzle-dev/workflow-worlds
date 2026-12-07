@@ -63,6 +63,16 @@ queueTests({
 });
 ```
 
+### Queue Auth Tests
+
+Tests that queue workers in other processes deliver with the app's queue key. Each worker is a child process that creates the World and starts its queue. Pass `sharesStoredKey: false` for a World that keeps its key in memory:
+
+```typescript
+import { queueAuthTests } from '@workflow-worlds/testing';
+
+queueAuthTests({ worldPath: '/abs/path/to/dist/index.js', sharesStoredKey: true });
+```
+
 ### Hook Cleanup Tests
 
 Tests that hook tokens can be reused after workflow completion:
@@ -129,6 +139,7 @@ eventSourcingTests({
 |-------|-------|-------------|
 | `serializationTests` | 8 | Date objects, nested data, event ordering/shape |
 | `queueTests` | 4 | deployment ID and idempotent queueing |
+| `queueAuthTests` | 3 | Cross-process queue auth key, shared secret, short secret refused |
 | `hookCleanupTests` | 6 | Token cleanup, reuse, conflict behavior |
 | `streamerTests` | 7 | Binary chunks, named streams, stream indexing |
 | `outputPreservationTests` | 14 | Run/step output and input preservation |

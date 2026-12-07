@@ -21,6 +21,7 @@ import {
   type ValidQueueName,
 } from '@workflow/world';
 import { z } from 'zod';
+import type { QueueAuth } from './queue-auth.js';
 import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from './utils.js';
 
 const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
@@ -34,6 +35,9 @@ export interface QueueConfig {
    * Turso client instance.
    */
   client: Client;
+
+  /** Authenticates the deliveries this queue sends. */
+  auth: QueueAuth;
 
   /**
    * Base URL for HTTP callbacks.
@@ -79,6 +83,25 @@ function getBaseUrl(configBaseUrl?: string): string {
   }
   const port = process.env.PORT ?? '3000';
   return `http://localhost:${port}`;
+}
+
+/**
+ * The queue auth key every process on this database shares: the first
+ * process to get here stores its candidate, and every one reads that back.
+ */
+export async function storeQueueAuthKey(client: Client, candidate: string): Promise<string> {
+  const [, , stored] = await client.batch(
+    [
+      'CREATE TABLE IF NOT EXISTS workflow_queue_auth (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL)',
+      {
+        sql: 'INSERT INTO workflow_queue_auth (id, key) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
+        args: [candidate],
+      },
+      'SELECT key FROM workflow_queue_auth WHERE id = 1',
+    ],
+    'write'
+  );
+  return stored.rows[0]?.key as string;
 }
 
 /**
@@ -159,10 +182,12 @@ export function createQueue(config: QueueConfig): {
             'x-vqs-queue-name': queueName,
             'x-vqs-message-id': messageId,
             'x-vqs-message-attempt': String(attempt),
+            ...(await config.auth.headers()),
           },
           body: payload,
         }
       );
+      await config.auth.onResponse(response);
 
       if (response.ok) {
         // Mark message as completed

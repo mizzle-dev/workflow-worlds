@@ -108,7 +108,7 @@ jobOptions.deduplication = {
 
 ## Test Suite
 
-`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`. `inBandFence` and `queueAuth` skip because this World does not declare them. Every other test must pass.
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`. `inBandFence` skips because this World does not declare it, and 7 of the 10 `queueAuth` tests run only against world-local. Every other test must pass.
 
 ## Supported Servers
 

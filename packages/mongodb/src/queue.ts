@@ -21,6 +21,7 @@ import {
 } from '@workflow/world';
 import type { Collection, ChangeStream, MongoClient } from 'mongodb';
 import { z } from 'zod';
+import type { QueueAuth, QueueAuthConfig } from './queue-auth.js';
 import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from './utils.js';
 
 const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
@@ -45,7 +46,7 @@ function payloadText(payload: unknown): string {
 /**
  * Configuration for the queue.
  */
-export interface QueueConfig {
+export interface QueueConfig extends QueueAuthConfig {
   /**
    * Base URL for HTTP callbacks.
    * If not provided, uses WORKFLOW_SERVICE_URL environment variable.
@@ -272,10 +273,35 @@ async function detectChangeStreamSupport(
 // Queue Implementation
 // =============================================================================
 
+const QUEUE_AUTH_KEY_ID = 'queue-auth-key';
+
+/**
+ * The queue auth key every process on this database shares: the first
+ * process to get here stores its candidate, and every one reads that back.
+ */
+export async function storeQueueAuthKey(
+  client: MongoClient,
+  databaseName: string,
+  candidate: string
+): Promise<string> {
+  const keys = client.db(databaseName).collection<{ _id: string; key: string }>('queue_auth');
+  try {
+    await keys.updateOne(
+      { _id: QUEUE_AUTH_KEY_ID },
+      { $setOnInsert: { key: candidate } },
+      { upsert: true }
+    );
+  } catch (error) {
+    // Two concurrent upserts: the loser's insert hits the winner's _id.
+    if ((error as { code?: number }).code !== 11000) throw error;
+  }
+  return (await keys.findOne({ _id: QUEUE_AUTH_KEY_ID }))?.key as string;
+}
+
 /**
  * Creates the Queue implementation using MongoDB.
  */
-export async function createQueue(config: QueueConfig = {}): Promise<{
+export async function createQueue(config: QueueConfig, auth: QueueAuth): Promise<{
   queue: Queue;
   client: MongoClient;
   start: () => Promise<void>;
@@ -542,11 +568,13 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
               'x-vqs-queue-name': msg.queueName,
               'x-vqs-message-id': msg.messageId,
               'x-vqs-message-attempt': String(msg.attempt),
+              ...(await auth.headers()),
             },
             body: payloadText(msg.payload),
             signal: abortController.signal,
           }
         );
+        await auth.onResponse(response);
 
         if (response.ok) {
           const success = await completeMessage(msg.messageId, lockToken);

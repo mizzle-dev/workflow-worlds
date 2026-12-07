@@ -50,6 +50,7 @@ All configuration options can be set via code or environment variables. Environm
 | `WORKFLOW_MONGODB_CHANGE_STREAMS` | Enable change streams (`true`/`false`) | `true` |
 | `WORKFLOW_SERVICE_URL` | Base URL for HTTP callbacks | `http://localhost:{PORT}` |
 | `WORKFLOW_CONCURRENCY` | Max concurrent message processing | `20` |
+| `WORKFLOW_QUEUE_AUTH_SECRET` | Shared secret that authenticates queue deliveries (see [Queue Authentication](#queue-authentication)) | Key stored in the database |
 
 ### Programmatic Configuration
 
@@ -75,6 +76,10 @@ interface MongoDBWorldConfig {
   // Env: WORKFLOW_MONGODB_CHANGE_STREAMS
   // Note: Requires MongoDB replica set
   useChangeStreams?: boolean;
+
+  // Shared secret that authenticates queue deliveries (32+ characters)
+  // Env: WORKFLOW_QUEUE_AUTH_SECRET
+  queueAuthSecret?: string;
 }
 ```
 
@@ -93,6 +98,26 @@ const world = createWorld({
 });
 ```
 
+## Queue Authentication
+
+This World declares `queueAuthMode: 'loopback'`. The app's flow route (`/.well-known/workflow/v1/flow`) answers 401 to any delivery that does not carry the app's queue key in the `x-workflow-auth` header. A request from outside the app cannot start a run, fail a running one, or re-trigger a step.
+
+Every process that sends or receives deliveries must use the same key. The World takes it from the first of these that is set:
+
+1. `queueAuthSecret` in the `createWorld()` config.
+2. The `WORKFLOW_QUEUE_AUTH_SECRET` environment variable.
+3. A random key stored in the `queue_auth` collection, in the document with `_id: 'queue-auth-key'`. The first process to need it stores it, and every other process on the same database reads it.
+
+The secret must be at least 32 characters. To make one, run `openssl rand -base64 32`.
+
+**Workers in other processes or on other machines.** With the default, there is nothing to set: each process that connects to the same database uses the same key. If you set `WORKFLOW_QUEUE_AUTH_SECRET`, set the same value on the app and on every worker. A worker with a different secret has its deliveries refused, and it marks each message failed after its retries run out.
+
+**Rotating the key.** To rotate a stored key, delete it. The next process that needs a key stores a new one. A sender holding the old key is refused once, reloads, and retries. To rotate a secret, change it everywhere and restart.
+
+Anyone who can read the database can read the stored key. They can already change runs directly, so the key gives them no new access. Use `WORKFLOW_QUEUE_AUTH_SECRET` if you want the key kept out of the database.
+
+To turn the check off on a trusted network, set `WORKFLOW_QUEUE_AUTH=off` on the app. The runtime refuses this setting while dynamic workflows are enabled.
+
 ## Collections
 
 The MongoDB World creates the following collections:
@@ -104,6 +129,7 @@ The MongoDB World creates the following collections:
 - `stream_chunks` - Stream output chunks
 - `stream_runs` - Run-to-stream mapping for `listStreamsByRunId`
 - `queue_messages` - Persistent message queue with status tracking
+- `queue_auth` - The stored queue auth key (see [Queue Authentication](#queue-authentication))
 
 ## Indexes
 

@@ -26,6 +26,8 @@ import {
   type QueuePrefix,
   type ValidQueueName,
 } from '@workflow/world';
+import type { Redis } from 'ioredis';
+import type { QueueAuth, QueueAuthConfig } from './queue-auth.js';
 import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from './utils.js';
 
 /**
@@ -41,7 +43,7 @@ interface JobData {
 /**
  * Configuration for the queue.
  */
-export interface QueueConfig {
+export interface QueueConfig extends QueueAuthConfig {
   /**
    * Base URL for HTTP callbacks.
    * Default: http://localhost:${PORT}
@@ -76,6 +78,20 @@ export interface QueueConfig {
 /**
  * Gets the base URL for HTTP callbacks.
  */
+/**
+ * The queue auth key every process on this Redis shares: the first process
+ * to get here stores its candidate, and every one reads that back.
+ */
+export async function storeQueueAuthKey(
+  redis: Redis,
+  keyPrefix: string,
+  candidate: string
+): Promise<string> {
+  const key = `${keyPrefix}:queue-auth-key`;
+  await redis.set(key, candidate, 'NX');
+  return (await redis.get(key)) as string;
+}
+
 function getBaseUrl(configBaseUrl?: string): string {
   if (configBaseUrl) {
     return configBaseUrl;
@@ -90,12 +106,13 @@ function getBaseUrl(configBaseUrl?: string): string {
 export async function createQueue(options: {
   redisUrl: string;
   config?: QueueConfig;
+  auth: QueueAuth;
 }): Promise<{
   queue: WorkflowQueue;
   start: () => Promise<void>;
   close: () => Promise<void>;
 }> {
-  const { redisUrl, config = {} } = options;
+  const { redisUrl, config = {}, auth } = options;
   const concurrency = config.concurrency ?? 20;
   const maxRetries = config.maxRetries ?? 3;
   const idempotencyTtlMs = config.idempotencyTtlMs ?? 60000;
@@ -138,10 +155,12 @@ export async function createQueue(options: {
             'x-vqs-queue-name': job.name,
             'x-vqs-message-id': job.id ?? generateUlid(),
             'x-vqs-message-attempt': String(job.attemptsMade + 1),
+            ...(await auth.headers()),
           },
           body: job.data.payload,
           signal: AbortSignal.timeout(httpTimeoutMs),
         });
+        await auth.onResponse(response);
 
         if (response.ok) {
           return; // Success

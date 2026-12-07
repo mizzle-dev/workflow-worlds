@@ -53,3 +53,6 @@ export type { EventSourcingTestOptions } from './event-sourcing.js';
 
 export { slotIdentityTests } from './slot-identity.js';
 export type { SlotIdentityTestOptions } from './slot-identity.js';
+
+export { queueAuthTests } from './queue-auth.js';
+export type { QueueAuthTestOptions } from './queue-auth.js';
