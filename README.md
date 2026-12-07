@@ -53,6 +53,8 @@ A World provides the infrastructure layer for Workflow DevKit, handling:
 | [@workflow-worlds/redis](./packages/redis) | Redis World using BullMQ for queues, Redis Streams for output | ✅ Ready |
 | [@workflow-worlds/turso](./packages/turso) | Turso/libSQL World for embedded or remote SQLite databases | ✅ Ready |
 
+To deploy the MongoDB, Redis, or Turso World to Vercel, Netlify, or another platform that runs your app as functions, follow the "Deploy to a serverless platform" section in that package's README. The deployed function needs the World registered in code, and the queue needs a separate long-running worker.
+
 ## Documentation
 
 - [Introduction](./docs/01-introduction.md) - What is a World and why it exists

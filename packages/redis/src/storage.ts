@@ -46,6 +46,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   stripEventDataRefs,
@@ -88,6 +89,7 @@ import {
   fromCbor,
   generateUlid,
 } from './utils.js';
+import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
 
 
 /**
@@ -151,6 +153,8 @@ function fieldsOf(entity: object): string[] {
 export async function createStorage(options: {
   redis: Redis;
   config?: RedisStorageConfig;
+  /** Deletes a purged run's stream chunks, which live in the streamer. */
+  purgeRunStreams?: (runId: string) => Promise<void>;
 }): Promise<{ storage: Storage }> {
   const { redis, config = {} } = options;
   const prefix = config.keyPrefix ?? 'workflow';
@@ -337,6 +341,88 @@ export async function createStorage(options: {
         m: step.stepId,
       },
     ];
+  }
+
+  /**
+   * A finished zero-retention run with no `expiredAt` lost its purge: the
+   * process stopped between the terminal commit and the purge. Reading it
+   * finishes the purge, so its data never outlives the first read.
+   */
+  async function purgedOnRead(run: WorkflowRun): Promise<WorkflowRun | undefined> {
+    if (run.expiredAt || !purgesOnFinish(run)) return undefined;
+    return purgeRunIfRequested(run.runId);
+  }
+
+  /**
+   * Deletes a finished run's user data when it asked for zero retention (see
+   * retention.ts). Idempotent, so it also runs after a step write lands on an
+   * ended run, which purges what that write stored. The scrub and the run's
+   * `expiredAt` commit in one script, guarded on the `expiredAt` it read, so
+   * two concurrent purges cannot interleave their stubs.
+   */
+  async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+    for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt++) {
+      const current = await readRun(runId);
+      if (!current || !purgesOnFinish(current)) return undefined;
+      // Streams go before the run is stamped, so a crash between the two leaves
+      // a run `purgedOnRead` repairs, and again after, for chunks a step wrote
+      // in between (writes are refused only once the stamp lands).
+      if (attempt === 0) await options.purgeRunStreams?.(runId);
+      const { run, stub } = purgedRun(current, new Date());
+      const [stepIds, eventIds, hookIds] = await Promise.all([
+        redis.zrange(keys.stepsIdxRun(runId), 0, -1),
+        redis.zrange(keys.eventsIdx(runId), 0, -1),
+        redis.smembers(keys.hooksIdxRun(runId)),
+      ]);
+      const [steps, events, hooks] = await Promise.all([
+        Promise.all(stepIds.map((stepId) => readStep(runId, stepId))),
+        readEvents(runId, eventIds),
+        Promise.all(hookIds.map(readHook)),
+      ]);
+
+      const guards: Guard[] = [
+        { t: 'field_eq', k: keys.run(runId), f: 'expiredAt', v: current.expiredAt?.toISOString() ?? null },
+      ];
+      const ops: Op[] = [
+        {
+          o: 'hset',
+          k: keys.run(runId),
+          fields: fieldsOf({
+            input: run.input,
+            output: run.output,
+            error: run.error,
+            startHook: run.startHook,
+            expiredAt: run.expiredAt,
+          }),
+        },
+        { o: 'hdel', k: keys.run(runId), fields: ['dynamicWorkflowCode'] },
+      ];
+      for (const step of steps) {
+        if (!step) continue;
+        const { input, output, error } = purgedStep(step, stub);
+        ops.push({ o: 'hset', k: keys.step(runId, step.stepId), fields: fieldsOf({ input, output, error }) });
+      }
+      for (const event of events) {
+        const { runId: _runId, eventId, ...stored } = event as Event & { eventData?: Record<string, unknown> };
+        stored.eventData = purgedEventData(event.eventType, stored.eventData, stub);
+        ops.push({ o: 'hset', k: keys.eventsHash(runId), fields: [eventId, toCbor(stored)] });
+      }
+      for (const hook of hooks) {
+        if (!hook) continue;
+        // A hook disposed meanwhile must not be recreated as a partial hash.
+        guards.push({ t: 'exists', k: keys.hook(hook.hookId) });
+        ops.push({ o: 'hset', k: keys.hook(hook.hookId), fields: fieldsOf({ metadata: purgedHook(hook, stub).metadata }) });
+      }
+
+      if ((await commit(redis, { guards, ops })).ok) {
+        await options.purgeRunStreams?.(runId);
+        return run;
+      }
+    }
+    throw new WorkflowWorldError(
+      `Could not purge run "${runId}" after ${MAX_COMMIT_ATTEMPTS} attempts`,
+      { status: 503 }
+    );
   }
 
   /**
@@ -690,6 +776,17 @@ export async function createStorage(options: {
       );
     }
 
+    // An outcome may settle after its run ended. The purge re-reads the run
+    // after this commit, so a run that ended after `currentRun` was read is
+    // caught too.
+    if (
+      !needsLiveRun &&
+      (isTerminalWorkflowRunStatus(currentRun.status) ||
+        purgesUserDataOnFinish(currentRun.attributes))
+    ) {
+      await purgeRunIfRequested(runId);
+    }
+
     const event = { ...body, runId, eventId: result.eventId! } as Event;
     const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
     return {
@@ -838,7 +935,8 @@ export async function createStorage(options: {
           },
           body
         );
-        return finish(event!, allocated, { run: filterRun(currentRun, entityRD) });
+        const purged = await purgeRunIfRequested(runId);
+        return finish(event!, allocated, { run: filterRun(purged ?? currentRun, entityRD) });
       }
       if (data.eventType === 'run_started') {
         throw new RunExpiredError(
@@ -848,6 +946,8 @@ export async function createStorage(options: {
         );
       }
       if (isTerminalRunEventType(data.eventType)) {
+        // A redelivery after a crash between the terminal commit and its purge.
+        await purgeRunIfRequested(runId);
         throw new EntityConflictError(
           `Cannot transition run from terminal state "${currentRun.status}"`
         );
@@ -948,7 +1048,8 @@ export async function createStorage(options: {
           body
         );
         const run = { ...currentRun, ...changes } as WorkflowRun;
-        return finish(event!, allocated, { run: filterRun(run, entityRD) });
+        const purged = await purgeRunIfRequested(runId);
+        return finish(event!, allocated, { run: filterRun(purged ?? run, entityRD) });
       }
 
       case 'attr_set': {
@@ -1178,6 +1279,18 @@ export async function createStorage(options: {
           },
           body
         );
+        // A step still running when its run ended may settle afterwards. The
+        // purge re-reads the run after this commit, so a run that ended after
+        // `currentRun` was read is caught too. A run that never asked for
+        // zero retention cannot start asking, since `$retention` is reserved.
+        if (
+          (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) &&
+          (await purgeRunIfRequested(runId))
+        ) {
+          return finish(event!, allocated, {
+            step: filterStep((await readStep(runId, stepId))!, entityRD),
+          });
+        }
         const step = { ...existing, ...changes } as Step;
         return finish(event!, allocated, { step: filterStep(step, entityRD) });
       }
@@ -1496,7 +1609,7 @@ export async function createStorage(options: {
       async get(id: string, params?: { resolveData?: ResolveData }) {
         const run = await readRun(id);
         if (!run) throw new WorkflowRunNotFoundError(id);
-        return filterRun(run, params?.resolveData) as any;
+        return filterRun((await purgedOnRead(run)) ?? run, params?.resolveData) as any;
       },
       list: listRuns as Storage['runs']['list'],
     } as Storage['runs'],

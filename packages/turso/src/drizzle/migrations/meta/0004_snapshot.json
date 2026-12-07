@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "01a7d251-73ff-479f-880a-e873f719c712",
+  "id": "6e81b7c9-703c-4b1d-9142-172e58c8f809",
   "prevId": "1f18fc67-d2f8-4ecf-9ac6-c39a6bfd7d07",
   "tables": {
     "workflow_events": {
@@ -56,13 +56,6 @@
           "notNull": false,
           "autoincrement": false
         },
-        "seq_in_band": {
-          "name": "seq_in_band",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
         "created_at": {
           "name": "created_at",
           "type": "text",
@@ -89,7 +82,7 @@
             "type"
           ],
           "isUnique": true,
-          "where": "\"workflow_events\".\"type\" = 'hook_created' AND \"workflow_events\".\"spec_version\" IS NOT NULL"
+          "where": "\"workflow_events\".\"type\" IN ('step_created', 'hook_created', 'wait_created', 'wait_completed') AND \"workflow_events\".\"spec_version\" IS NOT NULL"
         }
       },
       "foreignKeys": {},
@@ -104,28 +97,6 @@
       },
       "uniqueConstraints": {},
       "checkConstraints": {}
-    },
-    "workflow_fence_tripwire": {
-      "name": "workflow_fence_tripwire",
-      "columns": {
-        "refused": {
-          "name": "refused",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "checkConstraints": {
-        "in_band_superseded": {
-          "name": "in_band_superseded",
-          "value": "\"workflow_fence_tripwire\".\"refused\" = 0"
-        }
-      }
     },
     "workflow_hooks": {
       "name": "workflow_hooks",
@@ -319,43 +290,6 @@
           "autoincrement": false,
           "default": 3
         },
-        "delivery_count": {
-          "name": "delivery_count",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": 0
-        },
-        "handoffs": {
-          "name": "handoffs",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "autoincrement": false,
-          "default": 0
-        },
-        "gate_run_id": {
-          "name": "gate_run_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "lease_until": {
-          "name": "lease_until",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
-        "live_key": {
-          "name": "live_key",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
         "not_before": {
           "name": "not_before",
           "type": "text",
@@ -387,22 +321,6 @@
             "not_before"
           ],
           "isUnique": false
-        },
-        "idx_queue_gate": {
-          "name": "idx_queue_gate",
-          "columns": [
-            "gate_run_id",
-            "status"
-          ],
-          "isUnique": false
-        },
-        "idx_queue_live_key": {
-          "name": "idx_queue_live_key",
-          "columns": [
-            "live_key"
-          ],
-          "isUnique": true,
-          "where": "\"queue_messages\".\"live_key\" IS NOT NULL AND \"queue_messages\".\"status\" IN ('pending', 'processing')"
         }
       },
       "foreignKeys": {},
@@ -524,6 +442,13 @@
         },
         "completed_at": {
           "name": "completed_at",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "expired_at": {
+          "name": "expired_at",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

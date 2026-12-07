@@ -60,4 +60,21 @@ describe('streamer race conditions', () => {
       expect(result).toBe(expected);
     }
   });
+
+  test('ignores data a redelivered writer appends after the close', async () => {
+    const encoder = new TextEncoder();
+    const id = `${Date.now()}-after-close`;
+    const streamName = `test-stream-after-close-${id}`;
+    const runId = `wrun_test-${id}`;
+
+    await streamer.streams.write(runId, streamName, encoder.encode('first'));
+    await streamer.streams.close(runId, streamName);
+    await streamer.streams.write(runId, streamName, encoder.encode('again'));
+    await streamer.streams.close(runId, streamName);
+
+    const { data } = await streamer.streams.getChunks(runId, streamName);
+    expect(data.map(({ data }) => new TextDecoder().decode(data))).toEqual(['first']);
+    expect(await streamer.streams.getInfo(runId, streamName)).toEqual({ tailIndex: 0, done: true });
+    expect(await withTimeout(readText(await streamer.streams.get(runId, streamName)), 5000)).toBe('first');
+  });
 });

@@ -1,7 +1,9 @@
 /**
- * A database written by the previous release (migrations 0000-0003), carried
- * through this release's migrations: its runs keep a correct in-band count and
- * its queued messages keep counting their attempts.
+ * A database written by an earlier schema, carried through this release's
+ * migrations: its runs keep a correct in-band count and its queued messages
+ * keep counting their attempts. It starts from the last release (0.3.0,
+ * migrations 0000-0003) and from main before the fence (0000-0004, which adds
+ * the runs' `expired_at`).
  */
 
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -23,76 +25,77 @@ import { createStorage } from '../dist/storage.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const migrationsFolder = join(__dirname, '..', 'src', 'drizzle', 'migrations');
-/** The last migration the previous release shipped. */
-const PREVIOUS_RELEASE_MIGRATIONS = 4;
 const generateUlid = monotonicFactory();
 
-let dir: string;
-let client: Client;
+describe.each([
+  ['the 0.3.0 release', 4],
+  ['main before the fence', 5],
+])('turso upgrade from %s', (_label, earlierMigrations) => {
+  let dir: string;
+  let client: Client;
 
-async function migrateWith(folder: string): Promise<void> {
-  await migrate(drizzle(client), { migrationsFolder: folder, migrationsTable: 'workflow_migrations' });
-}
-
-/** A copy of the migrations folder that ends where the previous release ended. */
-function previousReleaseMigrations(): string {
-  const folder = join(dir, 'previous-migrations');
-  mkdirSync(join(folder, 'meta'), { recursive: true });
-  const journal = JSON.parse(readFileSync(join(migrationsFolder, 'meta', '_journal.json'), 'utf8'));
-  journal.entries = journal.entries.slice(0, PREVIOUS_RELEASE_MIGRATIONS);
-  for (const entry of journal.entries) {
-    cpSync(join(migrationsFolder, `${entry.tag}.sql`), join(folder, `${entry.tag}.sql`));
+  async function migrateWith(folder: string): Promise<void> {
+    await migrate(drizzle(client), { migrationsFolder: folder, migrationsTable: 'workflow_migrations' });
   }
-  writeFileSync(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
-  return folder;
-}
 
-const runId = `wrun_${generateUlid()}`;
-const messageId = `msg_${generateUlid()}`;
+  /** A copy of the migrations folder that ends after `earlierMigrations` migrations. */
+  function earlierSchemaMigrations(): string {
+    const folder = join(dir, 'earlier-migrations');
+    mkdirSync(join(folder, 'meta'), { recursive: true });
+    const journal = JSON.parse(readFileSync(join(migrationsFolder, 'meta', '_journal.json'), 'utf8'));
+    journal.entries = journal.entries.slice(0, earlierMigrations);
+    for (const entry of journal.entries) {
+      cpSync(join(migrationsFolder, `${entry.tag}.sql`), join(folder, `${entry.tag}.sql`));
+    }
+    writeFileSync(join(folder, 'meta', '_journal.json'), JSON.stringify(journal));
+    return folder;
+  }
 
-beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), 'turso-upgrade-'));
-  client = createClient({ url: `file:${join(dir, 'workflow.db')}` });
-  await migrateWith(previousReleaseMigrations());
+  const runId = `wrun_${generateUlid()}`;
+  const messageId = `msg_${generateUlid()}`;
 
-  const now = new Date().toISOString();
-  await client.batch(
-    [
-      {
-        sql: `INSERT INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, attributes, spec_version, created_at, updated_at)
-              VALUES (?, 'dpl_upgrade', 'upgrade', 'pending', ?, ?, 8, ?, ?)`,
-        args: [runId, encode([]), encode({}), now, now],
-      },
-      {
-        sql: `INSERT INTO workflow_events (run_id, event_id, type, payload, spec_version, created_at)
-              VALUES (?, ?, 'run_created', ?, 8, ?)`,
-        args: [
-          runId,
-          slotToEventId(FIRST_EVENT_SLOT),
-          encode({ eventData: { deploymentId: 'dpl_upgrade', workflowName: 'upgrade', input: [] } }),
-          now,
-        ],
-      },
-      // The previous release stored only `attempt`, the number of the next
-      // delivery: 2 after one failed delivery.
-      {
-        sql: `INSERT INTO queue_messages (message_id, queue_name, payload, status, attempt, max_attempts, not_before, created_at)
-              VALUES (?, '__wkf_workflow_upgrade', ?, 'pending', 2, 3, ?, ?)`,
-        args: [messageId, JSON.stringify({ runId, runSpecVersion: 8 }), now, now],
-      },
-    ],
-    'write'
-  );
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'turso-upgrade-'));
+    client = createClient({ url: `file:${join(dir, 'workflow.db')}` });
+    await migrateWith(earlierSchemaMigrations());
 
-  await migrateWith(migrationsFolder);
-});
+    const now = new Date().toISOString();
+    await client.batch(
+      [
+        {
+          sql: `INSERT INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, attributes, spec_version, created_at, updated_at)
+                VALUES (?, 'dpl_upgrade', 'upgrade', 'pending', ?, ?, 8, ?, ?)`,
+          args: [runId, encode([]), encode({}), now, now],
+        },
+        {
+          sql: `INSERT INTO workflow_events (run_id, event_id, type, payload, spec_version, created_at)
+                VALUES (?, ?, 'run_created', ?, 8, ?)`,
+          args: [
+            runId,
+            slotToEventId(FIRST_EVENT_SLOT),
+            encode({ eventData: { deploymentId: 'dpl_upgrade', workflowName: 'upgrade', input: [] } }),
+            now,
+          ],
+        },
+        // Before the fence the queue stored only `attempt`, the number of the
+        // next delivery: 2 after one failed delivery.
+        {
+          sql: `INSERT INTO queue_messages (message_id, queue_name, payload, status, attempt, max_attempts, not_before, created_at)
+                VALUES (?, '__wkf_workflow_upgrade', ?, 'pending', 2, 3, ?, ?)`,
+          args: [messageId, JSON.stringify({ runId, runSpecVersion: 8 }), now, now],
+        },
+      ],
+      'write'
+    );
 
-afterAll(() => {
-  client.close();
-  rmSync(dir, { recursive: true, force: true });
-});
+    await migrateWith(migrationsFolder);
+  });
 
-describe('turso upgrade from the previous release', () => {
+  afterAll(() => {
+    client.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test('a run written before the in-band count existed counts its in-band writes', async () => {
     const storage = createStorage({ client });
     expect((await storage.events.list({ runId })).snapshot).toEqual({ seq: 1, seqInBand: 1 });

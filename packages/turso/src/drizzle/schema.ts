@@ -75,6 +75,7 @@ export const runs = sqliteTable(
     // Timestamps as TEXT (ISO strings) - SQLite doesn't have native timestamp
     startedAt: text('started_at'),
     completedAt: text('completed_at'),
+    expiredAt: text('expired_at'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
@@ -239,7 +240,7 @@ export const queueMessages = sqliteTable(
     idempotencyKey: text('idempotency_key'),
     status: text('status').default('pending'),
     lockToken: text('lock_token'),
-    // Failed deliveries so far. Migration 0004 converted the next delivery's
+    // Failed deliveries so far. Migration 0005 converted the next delivery's
     // number that the previous release kept here.
     attempt: integer('attempt').default(0),
     maxAttempts: integer('max_attempts').default(3),

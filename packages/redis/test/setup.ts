@@ -110,3 +110,19 @@ export async function createStreamer() {
   });
   return { streamer };
 }
+
+/** Storage and streams on one backend, wired as `createWorld` wires them. */
+export async function createStorageWithStreams() {
+  const client = getRedisClient();
+  await waitForRedisReady(client);
+  const config = { keyPrefix: 'test-extended' };
+  const { createStreamer } = await import(join(__dirname, '..', 'dist', 'streamer.js'));
+  const { createStorage } = await import(join(__dirname, '..', 'dist', 'storage.js'));
+  const streamer = await createStreamer({ redis: client, config });
+  const { storage } = await createStorage({
+    redis: client,
+    config,
+    purgeRunStreams: streamer.purgeRunStreams,
+  });
+  return { world: { ...storage, ...streamer.streamer }, cleanup: streamer.close };
+}

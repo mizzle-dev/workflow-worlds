@@ -108,15 +108,19 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           });
         }
 
-        const [storageResult, queueResult, streamerResult] = await Promise.all([
-          createStorage({ redis: client, config }),
+        const [streamerResult, queueResult] = await Promise.all([
+          createStreamer({ redis: client, config }),
           createQueue({
             redisUrl,
             redis: client,
             config,
           }),
-          createStreamer({ redis: client, config }),
         ]);
+        const storageResult = await createStorage({
+          redis: client,
+          config,
+          purgeRunStreams: streamerResult.purgeRunStreams,
+        });
 
         debug('Initialization complete');
 

@@ -67,6 +67,7 @@ const DATE_FIELDS = new Set([
   'updatedAt',
   'startedAt',
   'completedAt',
+  'expiredAt',
   'retryAfter',
   'scheduledFor',
   'lockedUntil',

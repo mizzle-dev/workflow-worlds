@@ -91,6 +91,25 @@ export async function setRunSpecVersion(runId: string, specVersion: number) {
   await client.db('test-extended').collection('runs').updateOne({ runId }, { $set: { specVersion } });
 }
 
+/** Storage and streams on one database, with the storage purging the run's streams. */
+export async function createWorld() {
+  const client = getMongoClient();
+  await client.connect();
+  const streamerMod = await import(join(__dirname, '..', 'dist', 'streamer.js'));
+  const storageMod = await import(join(__dirname, '..', 'dist', 'storage.js'));
+  const { streamer, purgeRunStreams } = await streamerMod.createStreamer({
+    client,
+    databaseName: 'test-extended',
+    useChangeStreams: false,
+  });
+  const { storage } = await storageMod.createStorage({
+    client,
+    databaseName: 'test-extended',
+    purgeRunStreams,
+  });
+  return { world: { ...storage, ...streamer } };
+}
+
 export async function createStreamer() {
   const mod = await import(join(__dirname, '..', 'dist', 'streamer.js'));
   const client = getMongoClient();
