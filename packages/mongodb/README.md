@@ -271,7 +271,7 @@ The implementation throws the Workflow 5 error classes from `@workflow/errors`, 
 
 2. **Replica Sets**: For production, use a MongoDB replica set to enable change streams and high availability
 
-   A standalone server has no transactions, so a hook create that races its run's cancellation is written first and removed afterwards. While the hook exists, another run that creates a hook with the same token can see it and record a `hook_conflict` that names the removed hook. The token itself is not leaked. In the review of [#51](https://github.com/mizzle-dev/workflow-worlds/pull/51), 106 of 200 races produced such a conflict. A replica set closes this window.
+   A standalone server has no transactions, so a hook create that races the end of its run is written first and removed afterwards. While the hook exists, another run that creates a hook with the same token can see it and record a `hook_conflict` whose `conflictingRunId` names the ended run, although that run's hook was then removed. The token itself is not leaked. In the review of [#51](https://github.com/mizzle-dev/workflow-worlds/pull/51), 106 of 200 races produced such a conflict. A replica set closes this window.
 
 3. **Indexes**: All required indexes are created automatically, but monitor query performance
 

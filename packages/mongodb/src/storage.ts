@@ -1009,7 +1009,9 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           };
           // Another delivery may have started the step since `existing` was
           // read, so the undo takes back only this update: its attempt, and
-          // the fields it set while no later write has replaced them.
+          // the fields it set while no later write has replaced them. When two
+          // refused deliveries undo out of order, the attempt is right but the
+          // status stays `running`; the run has ended, so nothing reads it.
           const ours = {
             $and: [{ $eq: ['$status', 'running'] }, { $eq: ['$attempt', started.attempt] }],
           };

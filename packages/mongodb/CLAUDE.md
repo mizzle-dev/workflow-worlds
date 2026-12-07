@@ -74,7 +74,7 @@ close() → stop watcher
 
 4. **Queue Idempotency Window**: `queue()` deduplicates an idempotency key for 60 seconds with an upsert filtered on `createdAt`. A separate TTL index deletes completed and failed messages after the retention period.
 
-5. **Standalone Servers Undo Writes by Hand**: Without transactions, a run-scoped write commits first, and `ensureRunAlive` undoes it if the run has ended. An undo must reverse only its own write, because another delivery can write the same entity in between. One visible gap remains. When a hook create races its run's cancellation, another run using the same token can briefly see the losing hook and record a `hook_conflict` that names a hook that was then removed (106 of 200 races in the review of #51). The token is not leaked. Use a replica set to close the window.
+5. **Standalone Servers Undo Writes by Hand**: Without transactions, a run-scoped write commits first, and `ensureRunAlive` undoes it if the run has ended. An undo must reverse only its own write, because another delivery can write the same entity in between. One visible gap remains. When a hook create races the end of its run, another run using the same token can briefly see the losing hook and record a `hook_conflict` whose `conflictingRunId` names the ended run, although that run's hook was then removed (106 of 200 races in the review of #51). The token is not leaked. Use a replica set to close the window.
 
 ### Collections
 
