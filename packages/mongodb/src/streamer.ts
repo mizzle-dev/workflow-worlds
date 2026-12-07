@@ -209,20 +209,28 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
   }
 
   /**
-   * Data chunks in stream order, and whether the stream is closed. An EOF
-   * marker written by 0.3.0 has no position and sorts before every positioned
-   * chunk, so any EOF closes the stream without cutting off the chunks after
-   * it. Writers never append data after closing a stream.
+   * Data chunks in stream order, and whether the stream is closed. A
+   * positioned EOF ends the stream: a redelivered writer can append after it,
+   * and readers ignore that. An EOF written by 0.3.0 has no position and sorts
+   * before every positioned chunk, so it marks the stream closed without
+   * cutting off the chunks after it.
    */
   async function loadDataChunks(name: string): Promise<{ chunks: Uint8Array[]; done: boolean }> {
     const docs = await chunksCollection
       .find({ streamName: name })
       .sort({ seq: 1, chunkId: 1 })
       .toArray();
-    return {
-      chunks: docs.filter((doc) => !doc.eof).map((doc) => chunkBytes(doc.data)),
-      done: docs.some((doc) => doc.eof),
-    };
+    const chunks: Uint8Array[] = [];
+    let done = false;
+    for (const doc of docs) {
+      if (!doc.eof) {
+        chunks.push(chunkBytes(doc.data));
+        continue;
+      }
+      done = true;
+      if (doc.seq != null) break;
+    }
+    return { chunks, done };
   }
 
   const streams: Streamer['streams'] = {
@@ -347,6 +355,12 @@ export async function createStreamer(config: StreamerConfig = {}): Promise<{
                   lastSeq = row.seq;
                 }
                 if (row.eof) {
+                  // Every position before this one has been read.
+                  if (row.seq != null) {
+                    finish();
+                    controller.close();
+                    return;
+                  }
                   closed = true;
                   continue;
                 }
