@@ -19,6 +19,7 @@
 
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -64,6 +65,7 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
 
 // Monotonic ULID factory ensures IDs are always increasing
 const generateUlid = monotonicFactory();
@@ -83,9 +85,19 @@ interface Store {
   steps: Map<string, Step>;
   /** Each run's log, in position order: index i holds position i + 1. */
   events: Map<string, Event[]>;
-  hooks: Map<string, Hook>;
+  hooks: Map<string, StoredHook>;
   hookIdsByToken: Map<string, string>;
   waits: Map<string, Wait>;
+}
+
+/**
+ * `releaseAt` is set when the run ends and the hook is retained. It is unset
+ * exactly while the run is alive, so reads need no run lookup.
+ */
+type StoredHook = Hook & { releaseAt?: Date };
+
+function holdsToken(hook: StoredHook, now: Date): boolean {
+  return hook.releaseAt === undefined || hook.releaseAt > now;
 }
 
 function entityKey(runId: string, id: string): string {
@@ -117,8 +129,8 @@ function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Even
   return stripEventDataRefs(cloned, resolveData);
 }
 
-function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
-  const cloned = deepClone(hook);
+function filterHook(hook: StoredHook, resolveData: ResolveData = 'all'): Hook {
+  const { releaseAt: _releaseAt, ...cloned } = deepClone(hook);
   if (resolveData === 'none') {
     delete (cloned as Record<string, unknown>).metadata;
   }
@@ -201,9 +213,12 @@ export function createStorage(): Storage {
     };
   }
 
-  function dropRunHooksAndWaits(runId: string): void {
+  function dropRunHooksAndWaits(runId: string, now: Date): void {
     for (const [hookId, hook] of store.hooks.entries()) {
-      if (hook.runId === runId) {
+      if (hook.runId !== runId) continue;
+      if (hook.tokenRetentionUntil && hook.tokenRetentionUntil > now) {
+        hook.releaseAt = hook.tokenRetentionUntil;
+      } else {
         store.hooks.delete(hookId);
         store.hookIdsByToken.delete(hook.token);
       }
@@ -226,7 +241,7 @@ export function createStorage(): Storage {
     if (data.eventType === 'run_cancelled') {
       const cancelled = { ...run, status: 'cancelled', completedAt: now, updatedAt: now } as WorkflowRun;
       store.runs.set(run.runId, cancelled);
-      dropRunHooksAndWaits(run.runId);
+      dropRunHooksAndWaits(run.runId, now);
       return { run: filterRun(cancelled, entityResolveData(resolveData)) };
     }
     if (data.eventType === 'wait_completed' || data.eventType === 'hook_received') {
@@ -240,6 +255,42 @@ export function createStorage(): Storage {
       return { event: filterEvent(event, resolveData) };
     }
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
+  }
+
+  function readTokenHolder(token: string, now: Date): TokenHolder | null {
+    const hook = store.hooks.get(store.hookIdsByToken.get(token) ?? '');
+    if (!hook) return null;
+    if (!holdsToken(hook, now)) {
+      store.hooks.delete(hook.hookId);
+      store.hookIdsByToken.delete(token);
+      return null;
+    }
+    const run = store.runs.get(hook.runId);
+    return {
+      runId: hook.runId,
+      hookId: hook.hookId,
+      run: {
+        live: run !== undefined && !isTerminalWorkflowRunStatus(run.status),
+        status: run?.status,
+        specVersion: run?.specVersion,
+        workflowName: run?.workflowName,
+        deploymentId: run?.deploymentId,
+      },
+    };
+  }
+
+  function refuseReceive(runId: string, hookId: string, token: string | undefined): never {
+    const by = forceClaimedBy(
+      (store.events.get(runId) ?? []).filter((event) => event.correlationId === hookId)
+    );
+    if (!by) throw new HookNotFoundError(hookId);
+    const claimedToken = token ?? by.token ?? '';
+    const holder = readTokenHolder(claimedToken, new Date());
+    throw new HookForceClaimedError(
+      claimedToken,
+      holder?.runId ?? by.runId,
+      holder?.hookId ?? by.hookId
+    );
   }
 
   function createRun(
@@ -445,7 +496,7 @@ export function createStorage(): Storage {
         }
         store.runs.set(runId, run);
         // A run that ended releases its hook tokens and its waits.
-        dropRunHooksAndWaits(runId);
+        dropRunHooksAndWaits(runId, now);
         return finish(append(runId, body), { run: filterRun(run, entityRD) });
       }
 
@@ -619,20 +670,28 @@ export function createStorage(): Storage {
       case 'hook_created': {
         const hookId = data.correlationId;
         const { token } = data.eventData;
-        const ownerId = store.hookIdsByToken.get(token);
-        if (ownerId) {
-          const owner = store.hooks.get(ownerId);
-          if (ownerId === hookId && owner?.runId === runId) {
-            throw new EntityConflictError(`Hook "${hookId}" already created`);
-          }
+        const decision = decideHookCreate(
+          { runId, hookId, force: data.eventData.force === true },
+          readTokenHolder(token, now)
+        );
+        if (decision.kind === 'duplicate') {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        if (decision.kind === 'conflict') {
           const event = append(runId, {
             ...body,
             eventType: 'hook_conflict',
-            eventData: { token, conflictingRunId: owner?.runId },
+            eventData: {
+              token,
+              conflictingRunId: decision.conflictingRunId,
+              ...(decision.forceRefusedReason && {
+                forceRefusedReason: decision.forceRefusedReason,
+              }),
+            },
           });
           return finish(event);
         }
-        const hook: Hook = {
+        const hook: StoredHook = {
           runId,
           hookId,
           token,
@@ -644,7 +703,23 @@ export function createStorage(): Storage {
           specVersion,
           isWebhook: data.eventData.isWebhook,
           isSystem: data.eventData.isSystem,
+          tokenRetentionUntil: data.eventData.tokenRetentionUntil,
         };
+        if (decision.kind === 'takeover') {
+          const { victim, claimedFrom } = decision;
+          store.hooks.delete(victim.hookId);
+          if (victim.live) {
+            append(victim.runId, {
+              eventType: 'hook_disposed',
+              correlationId: victim.hookId,
+              eventData: { token, forceClaimedBy: { runId, hookId } },
+              specVersion: store.runs.get(victim.runId)?.specVersion ?? specVersion,
+              createdAt: now,
+            });
+          }
+          hook.claimedFrom = claimedFrom;
+          body.eventData = { ...(body.eventData as object), forceClaimedFrom: claimedFrom };
+        }
         store.hooks.set(hookId, hook);
         store.hookIdsByToken.set(token, hookId);
         return finish(append(runId, body), { hook: filterHook(hook, entityRD) });
@@ -652,13 +727,17 @@ export function createStorage(): Storage {
 
       case 'hook_received': {
         const hook = store.hooks.get(data.correlationId);
-        if (!hook || hook.runId !== runId) throw new HookNotFoundError(data.correlationId);
+        if (!hook || hook.runId !== runId || runIsTerminal) {
+          refuseReceive(runId, data.correlationId, data.eventData.token);
+        }
         return finish(append(runId, body));
       }
 
       case 'hook_disposed': {
         const hook = store.hooks.get(data.correlationId);
-        if (!hook || hook.runId !== runId) throw new HookNotFoundError(data.correlationId);
+        if (!hook || hook.runId !== runId || runIsTerminal) {
+          throw new HookNotFoundError(data.correlationId);
+        }
         store.hooks.delete(hook.hookId);
         store.hookIdsByToken.delete(hook.token);
         return finish(append(runId, body));
@@ -802,20 +881,21 @@ export function createStorage(): Storage {
     hooks: {
       async get(hookId: string, params?: GetHookParams) {
         const hook = store.hooks.get(hookId);
-        if (!hook) throw new HookNotFoundError(hookId);
+        if (!hook || !holdsToken(hook, new Date())) throw new HookNotFoundError(hookId);
         return filterHook(hook, params?.resolveData);
       },
 
       async getByToken(token: string, params?: GetHookParams) {
         const hookId = store.hookIdsByToken.get(token);
         const hook = hookId ? store.hooks.get(hookId) : undefined;
-        if (!hook) throw new HookNotFoundError(token);
+        if (!hook || !holdsToken(hook, new Date())) throw new HookNotFoundError(token);
         return filterHook(hook, params?.resolveData);
       },
 
       async list(params: ListHooksParams) {
+        const now = new Date();
         const matching = Array.from(store.hooks.values()).filter(
-          (hook) => !params.runId || hook.runId === params.runId
+          (hook) => (!params.runId || hook.runId === params.runId) && holdsToken(hook, now)
         );
         const result = page(matching, (hook) => hook.hookId, params.pagination, {
           limit: 100,

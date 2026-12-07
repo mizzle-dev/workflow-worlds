@@ -55,6 +55,7 @@ export function createWorld(config: StarterWorldConfig = {}): World {
 
   return {
     specVersion: mintedSpecVersion(),
+    capabilities: { hookRetention: { active: true }, hookForceClaim: true },
 
     // Spread all storage methods
     ...storage,
