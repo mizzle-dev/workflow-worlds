@@ -17,6 +17,7 @@
 import type { Client, InStatement, InValue, ResultSet, Row } from '@libsql/client';
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -31,6 +32,7 @@ import type {
   EventResult,
   EventsResolveData,
   Hook,
+  HookClaimedFrom,
   ListWorkflowRunsParams,
   PaginatedResponse,
   ResolveData,
@@ -62,14 +64,30 @@ import {
   validateUlidTimestamp,
 } from '@workflow/world';
 import { decode, encode } from 'cbor-x';
-import { generateUlid } from './utils.js';
-
+import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
+import { debug, generateUlid } from './utils.js';
 
 const TERMINAL_RUN_SQL = `('completed', 'failed', 'cancelled')`;
 const TERMINAL_STEP_SQL = `('completed', 'failed', 'cancelled')`;
 
 /** How many times an attribute write retries a lost compare-and-set. */
 const ATTR_SET_MAX_ATTEMPTS = 20;
+
+/** How many times a hook_created reads, decides and writes again after its write lost a race. */
+const MAX_HOOK_CLAIM_ATTEMPTS = 16;
+
+/** Binds one run ID. */
+const RUN_ALIVE_SQL = `EXISTS (SELECT 1 FROM workflow_runs WHERE run_id = ? AND status NOT IN ${TERMINAL_RUN_SQL})`;
+
+/**
+ * Binds the current time as an ISO string. `release_at` is set only by the
+ * terminal sweep on a hook it retains, so a hook whose run is alive always
+ * passes, without a run lookup.
+ */
+const HOLDS_TOKEN_SQL = '(release_at IS NULL OR release_at > ?)';
+
+/** A token's holder as read, with the `release_at` the takeover write checks again. */
+type StoredTokenHolder = TokenHolder & { releaseAt: string | null };
 
 // =============================================================================
 // Encoding helpers
@@ -202,6 +220,8 @@ function rowToHook(row: Row): Hook {
     specVersion: toNumber(row.spec_version),
     isWebhook: row.is_webhook === null ? undefined : Boolean(row.is_webhook),
     isSystem: row.is_system === null ? undefined : Boolean(row.is_system),
+    tokenRetentionUntil: toDate(row.token_retention_until),
+    claimedFrom: decodeCbor<HookClaimedFrom>(row.claimed_from),
   };
 }
 
@@ -250,6 +270,27 @@ function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Even
   return stripEventDataRefs(event, resolveData);
 }
 
+/**
+ * The terminal sweep, for the batch that ends `runId`: deletes the run's hooks,
+ * except a hook whose retention is still running, which keeps its token until
+ * `release_at`. Each statement acts only once the run is terminal.
+ */
+function releaseRunHooks(runId: string, nowStr: string): InStatement[] {
+  const ended = `(SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`;
+  return [
+    {
+      sql: `DELETE FROM workflow_hooks WHERE run_id = ? AND ${ended}
+              AND (token_retention_until IS NULL OR token_retention_until <= ?)`,
+      args: [runId, runId, nowStr],
+    },
+    {
+      sql: `UPDATE workflow_hooks SET release_at = token_retention_until
+            WHERE run_id = ? AND ${ended} AND release_at IS NULL`,
+      args: [runId, runId],
+    },
+  ];
+}
+
 function isUniqueViolation(error: unknown): boolean {
   const message = String((error as { message?: unknown })?.message ?? '');
   const code = String((error as { code?: unknown })?.code ?? '');
@@ -295,6 +336,54 @@ export function createStorage(config: StorageConfig): Storage {
     return result.rows[0];
   }
 
+  /** The hook holding `token` at `now`, read with its run in one statement. */
+  async function readTokenHolder(token: string, now: Date): Promise<StoredTokenHolder | null> {
+    const result = await client.execute({
+      sql: `SELECT h.hook_id, h.run_id, h.release_at, r.status, r.spec_version, r.workflow_name, r.deployment_id
+            FROM workflow_hooks h LEFT JOIN workflow_runs r ON r.run_id = h.run_id
+            WHERE h.token = ? AND ${HOLDS_TOKEN_SQL}`,
+      args: [token, now.toISOString()],
+    });
+    const row = result.rows[0];
+    if (!row) return null;
+    const status = (row.status as WorkflowRun['status'] | null) ?? undefined;
+    return {
+      runId: String(row.run_id),
+      hookId: String(row.hook_id),
+      releaseAt: (row.release_at as string | null) ?? null,
+      run: {
+        live: status !== undefined && !isTerminalWorkflowRunStatus(status),
+        status,
+        specVersion: toNumber(row.spec_version),
+        workflowName: (row.workflow_name as string | null) ?? undefined,
+        deploymentId: (row.deployment_id as string | null) ?? undefined,
+      },
+    };
+  }
+
+  /**
+   * Why a delivery to `hookId` was refused. A takeover leaves the hook's own
+   * `hook_disposed{forceClaimedBy}` row, and the delivery is redirected to the
+   * token's current holder. Anything else (a disposed hook, a retained hook on
+   * an ended run, a hook that never existed) is not found.
+   */
+  async function refuseReceive(runId: string, hookId: string, token: string | undefined): Promise<never> {
+    const disposals = await client.execute({
+      sql: `SELECT * FROM workflow_events WHERE run_id = ? AND correlation_id = ? AND type = 'hook_disposed'
+            ORDER BY event_id ASC`,
+      args: [runId, hookId],
+    });
+    const by = forceClaimedBy(disposals.rows.map(rowToEvent));
+    if (!by) throw new HookNotFoundError(hookId);
+    const claimedToken = token ?? by.token ?? '';
+    const holder = await readTokenHolder(claimedToken, new Date());
+    throw new HookForceClaimedError(
+      claimedToken,
+      holder?.runId ?? by.runId,
+      holder?.hookId ?? by.hookId
+    );
+  }
+
   /**
    * A statement that appends one event. `guarded` makes it insert only when
    * the statement before it in the same batch changed a row.
@@ -310,7 +399,8 @@ export function createStorage(config: StorageConfig): Storage {
     payload: Record<string, unknown>;
     specVersion: number;
     createdAt: string;
-    guard?: 'changed' | { hookExists: string };
+    /** `hookReceivable`: the hook belongs to this run and the run is alive. */
+    guard?: 'changed' | { hookReceivable: string };
   }): InStatement {
     const idSql = opts.eventId === undefined ? slotIdExpr() : '?';
     const idArgs: InValue[] = opts.eventId === undefined ? [opts.runId] : [opts.eventId];
@@ -319,8 +409,8 @@ export function createStorage(config: StorageConfig): Storage {
     if (opts.guard === 'changed') {
       where = 'WHERE changes() > 0';
     } else if (opts.guard) {
-      where = 'WHERE EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ? AND run_id = ?)';
-      whereArgs.push(opts.guard.hookExists, opts.runId);
+      where = `WHERE EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ? AND run_id = ?) AND ${RUN_ALIVE_SQL}`;
+      whereArgs.push(opts.guard.hookReceivable, opts.runId, opts.runId);
     }
     return {
       sql: `INSERT INTO workflow_events (run_id, event_id, type, correlation_id, payload, spec_version, created_at)
@@ -391,7 +481,7 @@ export function createStorage(config: StorageConfig): Storage {
           sql: `UPDATE workflow_runs SET status = 'cancelled', completed_at = COALESCE(completed_at, ?), updated_at = ? WHERE run_id = ?`,
           args: [nowStr, nowStr, runId],
         },
-        { sql: 'DELETE FROM workflow_hooks WHERE run_id = ?', args: [runId] },
+        ...releaseRunHooks(runId, nowStr),
       ]);
       const row = await getRunRow(runId);
       return { run: row ? filterRun(rowToRun(row), entityResolveData(resolveData)) : undefined };
@@ -742,11 +832,7 @@ export function createStorage(config: StorageConfig): Storage {
             args: [...setArgs, nowStr, nowStr, runId],
           },
           append({ guard: 'changed' }),
-          // A run that ended releases its hook tokens and its waits.
-          {
-            sql: `DELETE FROM workflow_hooks WHERE run_id = ? AND (SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`,
-            args: [runId, runId],
-          },
+          ...releaseRunHooks(runId, nowStr),
           {
             sql: `DELETE FROM workflow_waits WHERE run_id = ? AND (SELECT status FROM workflow_runs WHERE run_id = ?) IN ${TERMINAL_RUN_SQL}`,
             args: [runId, runId],
@@ -1006,33 +1092,75 @@ export function createStorage(config: StorageConfig): Storage {
       case 'hook_created': {
         const hookId = data.correlationId;
         const { token } = data.eventData;
-        const conflict = async (conflictingRunId: string | undefined) => {
-          const [result] = await writeBatch([
-            append({
-              eventType: 'hook_conflict',
-              payload: { eventData: { token, conflictingRunId } },
-            }),
-          ]);
-          return finish(result.rows[0]);
-        };
-        const owner = await client.execute({
-          sql: 'SELECT hook_id, run_id FROM workflow_hooks WHERE token = ?',
-          args: [token],
-        });
-        if (owner.rows.length > 0) {
-          const ownerRow = owner.rows[0];
-          if (String(ownerRow.hook_id) === hookId && String(ownerRow.run_id) === runId) {
+        const force = data.eventData.force === true;
+        for (let attempt = 0; attempt < MAX_HOOK_CLAIM_ATTEMPTS; attempt++) {
+          const at = new Date();
+          const atStr = at.toISOString();
+          const holder = await readTokenHolder(token, at);
+          const decision = decideHookCreate({ runId, hookId, force }, holder);
+          if (decision.kind === 'duplicate') {
             throw new EntityConflictError(`Hook "${hookId}" already created`);
           }
-          return conflict(String(ownerRow.run_id));
-        }
-        let results: ResultSet[];
-        try {
-          results = await writeBatch([
+          if (decision.kind === 'conflict') {
+            const [result] = await writeBatch([
+              append({
+                eventType: 'hook_conflict',
+                payload: {
+                  eventData: {
+                    token,
+                    conflictingRunId: decision.conflictingRunId,
+                    ...(decision.forceRefusedReason && {
+                      forceRefusedReason: decision.forceRefusedReason,
+                    }),
+                  },
+                },
+              }),
+            ]);
+            return finish(result.rows[0]);
+          }
+
+          // The first statement checks every premise the decision read; each
+          // later one runs only if the one before it wrote, so a stale read
+          // writes nothing and the loop decides again.
+          const statements: InStatement[] = [];
+          let claimedFrom: HookClaimedFrom | undefined;
+          if (decision.kind === 'takeover') {
+            const { victim } = decision;
+            claimedFrom = decision.claimedFrom;
+            statements.push({
+              // `release_at` is written once, when the victim's run ends, so
+              // an unchanged value means an unchanged lifecycle.
+              sql: `DELETE FROM workflow_hooks
+                    WHERE hook_id = ? AND run_id = ? AND token = ? AND release_at IS ?
+                      AND ${RUN_ALIVE_SQL}
+                      AND NOT EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ?)`,
+              args: [victim.hookId, victim.runId, token, holder!.releaseAt, runId, hookId],
+            });
+            if (victim.live) {
+              statements.push(
+                appendEventStatement({
+                  runId: victim.runId,
+                  eventType: 'hook_disposed',
+                  correlationId: victim.hookId,
+                  payload: { eventData: { token, forceClaimedBy: { runId, hookId } } },
+                  specVersion: holder!.run.specVersion ?? specVersion,
+                  createdAt: nowStr,
+                  guard: 'changed',
+                })
+              );
+            }
+          } else {
+            // A retained hook whose release time has passed still has its row.
+            statements.push({
+              sql: 'DELETE FROM workflow_hooks WHERE token = ? AND release_at <= ?',
+              args: [token, atStr],
+            });
+          }
+          statements.push(
             {
-              sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, created_at, updated_at)
-                    SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, ?, ?, ?, ?
-                    WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`,
+              sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, token_retention_until, claimed_from, created_at, updated_at)
+                    SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, ?, ?, ?, ?, ?, ?
+                    WHERE ${claimedFrom ? 'changes() > 0' : RUN_ALIVE_SQL}`,
               args: [
                 hookId,
                 runId,
@@ -1041,57 +1169,83 @@ export function createStorage(config: StorageConfig): Storage {
                 specVersion,
                 data.eventData.isWebhook === undefined ? null : data.eventData.isWebhook ? 1 : 0,
                 data.eventData.isSystem ? 1 : 0,
+                toIso(data.eventData.tokenRetentionUntil),
+                claimedFrom ? encodeCbor(claimedFrom) : null,
                 nowStr,
                 nowStr,
-                runId,
+                ...(claimedFrom ? [] : [runId]),
               ],
             },
-            append({ guard: 'changed' }),
-          ]);
-        } catch (error) {
-          if (!isUniqueViolation(error)) throw error;
-          const raced = await client.execute({
-            sql: 'SELECT hook_id, run_id FROM workflow_hooks WHERE token = ?',
-            args: [token],
+            append({
+              payload: {
+                eventData: claimedFrom
+                  ? { ...data.eventData, forceClaimedFrom: claimedFrom }
+                  : data.eventData,
+              },
+              guard: 'changed',
+            })
+          );
+
+          let eventRows: Row[] = [];
+          try {
+            const results = await writeBatch(statements);
+            eventRows = results[results.length - 1].rows;
+          } catch (error) {
+            // The token or the hook ID was taken after the read.
+            if (!isUniqueViolation(error)) throw error;
+          }
+          if (eventRows.length > 0) {
+            const hookRow = await client.execute({
+              sql: 'SELECT * FROM workflow_hooks WHERE hook_id = ?',
+              args: [hookId],
+            });
+            return finish(eventRows[0], {
+              hook: filterHook(rowToHook(hookRow.rows[0]), entityRD),
+            });
+          }
+
+          const missed = await client.execute({
+            sql: `SELECT ${RUN_ALIVE_SQL} AS alive,
+                    EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ?)
+                      OR EXISTS (SELECT 1 FROM workflow_events WHERE run_id = ? AND correlation_id = ? AND type = 'hook_created') AS created`,
+            args: [runId, hookId, runId, hookId],
           });
-          const racedRow = raced.rows[0];
-          if (
-            !racedRow ||
-            (String(racedRow.hook_id) === hookId && String(racedRow.run_id) === runId)
-          ) {
+          if (!Number(missed.rows[0].alive)) {
+            throw new EntityConflictError('Cannot create new entities on terminal run');
+          }
+          if (Number(missed.rows[0].created)) {
             throw new EntityConflictError(`Hook "${hookId}" already created`);
           }
-          return conflict(String(racedRow.run_id));
+          debug('hook_created lost a race for its token; deciding again', {
+            runId,
+            hookId,
+            attempt,
+          });
         }
-        if (results[1].rows.length === 0) {
-          throw new EntityConflictError('Cannot create new entities on terminal run');
-        }
-        const hookRow = await client.execute({
-          sql: 'SELECT * FROM workflow_hooks WHERE hook_id = ?',
-          args: [hookId],
-        });
-        return finish(results[1].rows[0], {
-          hook: filterHook(rowToHook(hookRow.rows[0]), entityRD),
-        });
+        throw new WorkflowWorldError(
+          `Could not create hook "${hookId}" for token "${token}" under contention`,
+          { status: 503 }
+        );
       }
 
       case 'hook_received': {
-        // The existence check is in the INSERT itself, so a delivery cannot
-        // commit after the disposal it races.
+        // The checks are in the INSERT itself, so a delivery cannot commit
+        // after the takeover, disposal or terminal transition it races.
         const [result] = await writeBatch([
-          append({ guard: { hookExists: data.correlationId } }),
+          append({ guard: { hookReceivable: data.correlationId } }),
         ]);
         if (result.rows.length === 0) {
-          throw new HookNotFoundError(data.correlationId);
+          return refuseReceive(runId, data.correlationId, data.eventData.token);
         }
         return finish(result.rows[0]);
       }
 
       case 'hook_disposed': {
+        // An ended run's retained hook stays until its release time.
         const results = await writeBatch([
           {
-            sql: 'DELETE FROM workflow_hooks WHERE hook_id = ? AND run_id = ?',
-            args: [data.correlationId, runId],
+            sql: `DELETE FROM workflow_hooks WHERE hook_id = ? AND run_id = ? AND ${RUN_ALIVE_SQL}`,
+            args: [data.correlationId, runId, runId],
           },
           append({ guard: 'changed' }),
         ]);
@@ -1336,8 +1490,8 @@ export function createStorage(config: StorageConfig): Storage {
     hooks: {
       async get(hookId, params) {
         const result = await client.execute({
-          sql: 'SELECT * FROM workflow_hooks WHERE hook_id = ?',
-          args: [hookId],
+          sql: `SELECT * FROM workflow_hooks WHERE hook_id = ? AND ${HOLDS_TOKEN_SQL}`,
+          args: [hookId, new Date().toISOString()],
         });
         if (result.rows.length === 0) throw new HookNotFoundError(hookId);
         return filterHook(rowToHook(result.rows[0]), params?.resolveData);
@@ -1345,8 +1499,8 @@ export function createStorage(config: StorageConfig): Storage {
 
       async getByToken(token, params) {
         const result = await client.execute({
-          sql: 'SELECT * FROM workflow_hooks WHERE token = ?',
-          args: [token],
+          sql: `SELECT * FROM workflow_hooks WHERE token = ? AND ${HOLDS_TOKEN_SQL}`,
+          args: [token, new Date().toISOString()],
         });
         if (result.rows.length === 0) throw new HookNotFoundError(token);
         return filterHook(rowToHook(result.rows[0]), params?.resolveData);
@@ -1356,8 +1510,8 @@ export function createStorage(config: StorageConfig): Storage {
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         const limit = params.pagination?.limit ?? 100;
         const cursor = params.pagination?.cursor;
-        const conditions: string[] = [];
-        const args: InValue[] = [];
+        const conditions: string[] = [HOLDS_TOKEN_SQL];
+        const args: InValue[] = [new Date().toISOString()];
         if (params.runId) {
           conditions.push('run_id = ?');
           args.push(params.runId);
@@ -1366,9 +1520,8 @@ export function createStorage(config: StorageConfig): Storage {
           conditions.push(sortOrder === 'asc' ? 'hook_id > ?' : 'hook_id < ?');
           args.push(cursor);
         }
-        const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
         const result = await client.execute({
-          sql: `SELECT * FROM workflow_hooks ${where}
+          sql: `SELECT * FROM workflow_hooks WHERE ${conditions.join(' AND ')}
                 ORDER BY hook_id ${sortOrder === 'asc' ? 'ASC' : 'DESC'} LIMIT ?`,
           args: [...args, limit + 1],
         });
