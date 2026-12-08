@@ -43,6 +43,7 @@ await world.start();
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `WORKFLOW_REDIS_URI` | Redis connection string | `redis://localhost:6379` |
+| `WORKFLOW_SERVICE_URL` | Base URL for HTTP callbacks | `http://localhost:{PORT}` |
 | `PORT` | HTTP callback port for queue workers | `3000` |
 
 ## Architecture
@@ -52,7 +53,8 @@ await world.start();
 - **Steps**: Hash with composite key `{prefix}:steps:{runId}:{stepId}`
 - **Events**: Hash per run keyed by event ID, plus a Sorted Set scored by position (`ev:*` keys). Event IDs are `slotToEventId(position)`, and the position comes from `INCR` on `ev:seq:{runId}`.
 - **Commits**: every `events.create()` ends in one Lua script (`src/commit.ts`) that checks guards, applies the entity writes and appends the event atomically. If a guard fails, nothing is written and the caller re-reads and decides again.
-- **Hooks and waits**: Hashes indexed by run, deleted when the run reaches a terminal status
+- **Hooks and waits**: Hashes indexed by run, deleted when the run reaches a terminal status. A hook created with `tokenRetentionUntil` is kept instead: the terminal sweep sets `PEXPIREAT` on its hash, its token key and the run's hook index, so Redis releases the token at that time by the server's clock.
+- **Force claim**: a forced `hook_created` on a held token runs `decideHookCreate` (`src/hook-claim.ts`, byte-identical to the starter's) and commits the takeover in one script: the victim's hook is deleted, a live victim gets `hook_disposed{forceClaimedBy}`, and the token key names the claimer. A guard on the token key (`key_eq`) makes racing claimers form a chain.
 
 ### Queue (`queue.ts`)
 - **BullMQ** with one queue, `__wkf_workflow`. Workflow runs and step dispatches share it.
@@ -108,7 +110,7 @@ jobOptions.deduplication = {
 
 ## Test Suite
 
-`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`. `inBandFence` skips because this World does not declare it, and 7 of the 10 `queueAuth` tests run only against world-local. Every other test must pass.
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` against a Redis container at spec 9 (`inBandFence` and `maxConcurrency` are declared, so the fence tests run; `queueAuthMode: 'loopback'` is declared, so 3 `queueAuth` tests run and 7 run only against world-local). `test/spec8.test.ts` pins `WORKFLOW_SPEC_VERSION=8`. The other files in `test/` run the contract tests from `@workflow-worlds/testing`, including `slotIdentityTests`, `queueAuthTests`, `fenceFirstTests`, and `spec9QueueTests`. Every test that is not skipped must pass.
 
 ## Supported Servers
 

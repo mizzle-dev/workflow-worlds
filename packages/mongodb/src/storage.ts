@@ -19,6 +19,7 @@
 
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -34,14 +35,16 @@ import {
   entityResolveData,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
-  isLegacySpecVersion,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
-  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
   stripEventDataRefs,
   TERMINAL_STEP_STATUSES,
@@ -51,6 +54,7 @@ import {
   type AnyEventRequest,
   type CreateEventParams,
   type Event,
+  type EventLogSnapshot,
   type EventResult,
   type EventsResolveData,
   type GetHookParams,
@@ -70,6 +74,30 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { MongoClient, type ClientSession, type Collection, type Document } from 'mongodb';
+import {
+  eventTime,
+  fenceFor,
+  isFencedRunModel,
+  isStepOrWaitEvent,
+  parseFence,
+  refuseStaleFirst,
+  resilientStartRefusal,
+  runModel,
+  SPEC9_NEEDS_LIVE_RUN,
+  spec9AppendRefusal,
+  stepStartAttempt,
+  supersededError,
+  type Fence,
+} from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
+import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
+import {
+  decideHookCreate,
+  forceClaimedBy,
+  HOOK_CLAIM_MAX_ATTEMPTS,
+  lostRoundBackoff,
+  type TokenHolder,
+} from './hook-claim.js';
 import { generateUlid } from './utils.js';
 
 
@@ -78,14 +106,21 @@ const SLOT_INSERT_MAX_ATTEMPTS = 40;
 /** Collisions retried immediately before backing off with jitter. */
 const SLOT_INSERT_IMMEDIATE_ATTEMPTS = 8;
 /** Attribute writes retried after losing their compare-and-set. */
-const ATTR_SET_MAX_ATTEMPTS = 20;
+const ATTR_SET_MAX_ATTEMPTS = 60;
+
+const OUT_OF_BAND: Fence = { kind: 'out-of-band' };
 
 const TERMINAL_RUN = [...TERMINAL_WORKFLOW_RUN_STATUSES];
 const TERMINAL_STEP = [...TERMINAL_STEP_STATUSES];
 
 type WorkflowRunDocument = WorkflowRun & Document;
 type StepDocument = Step & Document;
-type HookDocument = Hook & Document;
+/**
+ * `releaseAt` is set by the terminal sweep on a hook it retains, so it is
+ * unset exactly while the hook's run is alive. `receiveWrites` exists only so
+ * a delivery writes the hook and write-conflicts with a takeover deleting it.
+ */
+type HookDocument = Hook & Document & { releaseAt?: Date; receiveWrites?: number };
 type WaitDocument = Wait & Document;
 interface EventDocument extends Document {
   runId: string;
@@ -94,14 +129,35 @@ interface EventDocument extends Document {
   correlationId?: string;
   eventData?: unknown;
   specVersion?: number;
+  seqInBand?: number;
   createdAt: Date;
 }
 
-/** Thrown when the position an insert computed was taken first. */
+/** An event for `commitWith` to append: to the commit's run unless `runId` names another. */
+type EventInsert = Omit<EventDocument, 'runId' | 'eventId'> & { runId?: string };
+
+/** A rate limit key's next free slot, shared by every run. */
+interface RateLimitDocument {
+  _id: string;
+  tatUs: number;
+}
+
+interface Tail {
+  slot: number | null;
+  seqInBand: number;
+}
+
+/**
+ * Thrown when the position an insert computed was taken first, or another
+ * reservation moved a rate limit key's `tat` first: the commit starts over.
+ */
 class SlotTaken extends Error {}
 
 /** Thrown when a run ended between the read that admitted a write and its commit. */
 class RunEnded extends Error {}
+
+/** Another writer created the run before this resilient start could. */
+class ResilientLostRace extends Error {}
 
 function isMongoBinaryLike(value: unknown): value is { _bsontype: string; value: () => Buffer } {
   return (
@@ -165,7 +221,12 @@ function cleanMongoDoc<T>(doc: T, topLevel = true): T {
     if (key === '_id') continue;
     // Bookkeeping fields live on the stored document only. Nested maps such as
     // `attributes` hold user keys and must keep every one of them.
-    if (topLevel && (key === 'attributesVersion' || key === 'entityWrites')) continue;
+    if (
+      topLevel &&
+      (key === 'attributesVersion' || key === 'entityWrites' || key === 'seqInBand')
+    ) {
+      continue;
+    }
     result[key] =
       typeof value === 'object' && value !== null && !(value instanceof Date)
         ? cleanMongoDoc(value, false)
@@ -189,19 +250,21 @@ function filterStep(step: Step, resolveData: ResolveData = 'all'): Step {
   return step;
 }
 
-function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
+function filterHook(stored: Hook, resolveData: ResolveData = 'all'): Hook {
+  const { releaseAt: _releaseAt, receiveWrites: _receiveWrites, ...hook } = stored as HookDocument;
   if (resolveData === 'none') {
     const { metadata: _metadata, ...rest } = hook;
     return rest as Hook;
   }
-  return hook;
+  return hook as Hook;
+}
+
+/** Matches hooks that still hold their token: run alive, or retention not yet over. */
+function holdingToken(now: Date): Document {
+  return { $or: [{ releaseAt: { $exists: false } }, { releaseAt: { $gt: now } }] };
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = event as Event & { eventData?: unknown };
-    return rest as Event;
-  }
   return stripEventDataRefs(event, resolveData);
 }
 
@@ -209,6 +272,11 @@ export interface MongoStorageConfig {
   mongoUrl?: string;
   databaseName?: string;
   client?: MongoClient;
+  /**
+   * Whether the spec 9 in-band writer fence was declared for this World.
+   * Requires a replica set or sharded cluster (transactions).
+   */
+  inBandFence?: boolean;
 }
 
 /**
@@ -235,7 +303,12 @@ async function migrateEventIndexes(events: Collection<EventDocument>): Promise<v
   }
 }
 
-export async function createStorage(config: MongoStorageConfig = {}): Promise<{
+export interface StorageOptions {
+  /** Deletes a purged run's stream chunks, which live in the streamer. */
+  purgeRunStreams?: (runId: string) => Promise<void>;
+}
+
+export async function createStorage(config: MongoStorageConfig & StorageOptions = {}): Promise<{
   storage: Storage;
   client: MongoClient;
   close: () => Promise<void>;
@@ -259,6 +332,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
   const eventsCollection = db.collection<EventDocument>('events');
   const hooksCollection = db.collection<HookDocument>('hooks');
   const waitsCollection = db.collection<WaitDocument>('waits');
+  const rateLimitsCollection = db.collection<RateLimitDocument>('rate_limits');
 
   await migrateEventIndexes(eventsCollection);
 
@@ -278,6 +352,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     hooksCollection.createIndex({ hookId: 1 }, { unique: true }),
     hooksCollection.createIndex({ token: 1 }, { unique: true }),
     hooksCollection.createIndex({ runId: 1 }),
+    hooksCollection.createIndex({ releaseAt: 1 }, { expireAfterSeconds: 0 }),
 
     waitsCollection.createIndex({ runId: 1, waitId: 1 }, { unique: true }),
   ]);
@@ -285,6 +360,15 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
   // Transactions need a replica set or a sharded cluster.
   const hello = await db.admin().command({ hello: 1 }).catch(() => ({}) as Document);
   const supportsTransactions = Boolean(hello.setName) || hello.msg === 'isdbgrid';
+  const declaredInBandFence = config.inBandFence === true;
+  const fenceActive = supportsTransactions && config.inBandFence !== false;
+
+  function standaloneFenceError(): WorkflowWorldError {
+    const message = declaredInBandFence
+      ? 'WORKFLOW_MONGODB_IN_BAND_FENCE is enabled, but this MongoDB server is standalone and does not support transactions. Use a replica set (a single-node replica set works), or set WORKFLOW_MONGODB_IN_BAND_FENCE=false to create spec 8 runs.'
+      : 'This MongoDB server is standalone and does not support transactions, which spec 9 runs and in-band writes require. Use a replica set (a single-node replica set works), or create spec 8 runs.';
+    return new WorkflowWorldError(message, { status: 500 });
+  }
 
   /**
    * Runs `fn` in a transaction where the deployment supports one, and
@@ -309,6 +393,109 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     return run ? (cleanMongoDoc(run) as WorkflowRun) : null;
   }
 
+  /**
+   * A finished zero-retention run with no `expiredAt` lost its purge: the
+   * process stopped between the terminal commit and the purge. Reading it
+   * finishes the purge, so its data never outlives the first read.
+   */
+  async function purgedOnRead(run: WorkflowRun): Promise<WorkflowRun | undefined> {
+    if (run.expiredAt || !purgesOnFinish(run)) return undefined;
+    return purgeRunIfRequested(run.runId);
+  }
+
+  /**
+   * Deletes a finished run's user data when it asked for zero retention (see
+   * retention.ts), in one transaction where the deployment allows. Idempotent,
+   * so it also runs after a step write lands on an ended run, and after a
+   * redelivered terminal event, which covers a crash before the first purge.
+   */
+  async function purgeRunIfRequested(runId: string): Promise<WorkflowRun | undefined> {
+    const before = await getRunById(runId);
+    if (!before || !purgesOnFinish(before)) return undefined;
+    // Streams go before the run is stamped, so a crash between the two leaves
+    // a run `purgedOnRead` repairs, and again after, for chunks a step wrote
+    // in between (writes are refused only once the stamp lands).
+    await config.purgeRunStreams?.(runId);
+    const purged = await atomically(async (session) => {
+      const doc = await runsCollection.findOne({ runId }, { session });
+      const current = doc ? (cleanMongoDoc(doc) as WorkflowRun) : null;
+      if (!current || !purgesOnFinish(current)) return undefined;
+      const { run, stub } = purgedRun(current, new Date());
+      const steps = await stepsCollection.find({ runId }, { session }).toArray();
+      if (steps.length > 0) {
+        await stepsCollection.bulkWrite(
+          steps.map((step) => {
+            const { input, output, error } = purgedStep(cleanMongoDoc(step) as Step, stub);
+            return {
+              updateOne: {
+                filter: { _id: step._id },
+                update: { $set: stripUndefined({ input, output, error }) },
+              },
+            };
+          }),
+          { session }
+        );
+      }
+      const events = await eventsCollection.find({ runId }, { session }).toArray();
+      const eventUpdates = events
+        .filter((event) => event.eventData && typeof event.eventData === 'object')
+        .map((event) => ({
+          updateOne: {
+            filter: { _id: event._id },
+            update: {
+              $set: {
+                eventData: stripUndefined(
+                  purgedEventData(
+                    event.eventType,
+                    cleanMongoDoc(event.eventData as Record<string, unknown>, false),
+                    stub
+                  )
+                ),
+              },
+            },
+          },
+        }));
+      if (eventUpdates.length > 0) await eventsCollection.bulkWrite(eventUpdates, { session });
+      const hooks = await hooksCollection.find({ runId }, { session }).toArray();
+      const hookUpdates = hooks
+        .map((hook) => ({
+          _id: hook._id,
+          metadata: purgedHook(cleanMongoDoc(hook) as Hook, stub).metadata,
+        }))
+        .filter((item) => item.metadata !== undefined);
+      if (hookUpdates.length > 0) {
+        await hooksCollection.bulkWrite(
+          hookUpdates.map(({ _id, metadata }) => ({
+            updateOne: {
+              filter: { _id },
+              update: { $set: { metadata } },
+            },
+          })),
+          { session }
+        );
+      }
+      // Last, so that on a standalone server a purge cut short leaves the run
+      // unstamped and the next read of it (`purgedOnRead`) finishes the job.
+      await runsCollection.updateOne(
+        { runId },
+        {
+          $set: stripUndefined<Record<string, unknown>>({
+            input: run.input,
+            output: run.output,
+            error: run.error,
+            startHook: run.startHook,
+            expiredAt: run.expiredAt,
+          }),
+          $unset: { dynamicWorkflowCode: '' },
+        },
+        { session }
+      );
+      return run;
+    });
+    if (purged) await config.purgeRunStreams?.(runId);
+    return purged;
+  }
+
   async function getStepById(runId: string, stepId: string): Promise<Step | null> {
     const step = await stepsCollection.findOne({ runId, stepId });
     return step ? (cleanMongoDoc(step) as Step) : null;
@@ -318,49 +505,95 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     return cleanMongoDoc(doc) as unknown as Event;
   }
 
-  /** The highest position `runId` holds, or null when its log predates positions. */
-  async function lastSlot(runId: string, session?: ClientSession): Promise<number | null> {
+  /** Reads the run's tail event doc: highest position and cumulative in-band count. */
+  async function readTail(runId: string, session?: ClientSession): Promise<Tail> {
     const last = await eventsCollection.findOne(
       { runId },
-      { sort: { eventId: -1 }, projection: { eventId: 1 }, session }
+      { sort: { eventId: -1 }, projection: { eventId: 1, seqInBand: 1 }, session }
     );
-    if (!last) return FIRST_EVENT_SLOT - 1;
-    return eventIdToSlot(last.eventId);
+    if (!last) {
+      return { slot: FIRST_EVENT_SLOT - 1, seqInBand: 0 };
+    }
+    return {
+      slot: eventIdToSlot(last.eventId),
+      seqInBand: last.seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION,
+    };
   }
 
   /**
-   * One insert at the next free position. Throws {@link SlotTaken} when
-   * another writer committed that position first.
+   * Reads a consistent `(seq, seqInBand)` snapshot from one tail document for
+   * slot-numbered runs when the fence is active.
    */
-  async function insertAtNextSlot(
+  async function readSnapshot(runId: string): Promise<EventLogSnapshot | undefined> {
+    if (!fenceActive) return undefined;
+    const [run, tailDoc] = await Promise.all([
+      runsCollection.findOne({ runId }, { projection: { specVersion: 1 } }),
+      eventsCollection.findOne(
+        { runId },
+        { sort: { eventId: -1 }, projection: { eventId: 1, seqInBand: 1 } }
+      ),
+    ]);
+    if (!run || !isFencedRunModel(runModel(run.specVersion))) return undefined;
+    if (!tailDoc) return undefined;
+    const slot = eventIdToSlot(tailDoc.eventId);
+    if (slot === null) return undefined;
+    return {
+      seq: slot,
+      seqInBand: tailDoc.seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION,
+    };
+  }
+
+  /**
+   * Inserts a contiguous block of events starting at `tail.slot + 1` with
+   * cumulative `seqInBand`. Throws {@link SlotTaken} when another writer
+   * committed the next position first.
+   */
+  async function insertBlock(
     runId: string,
-    body: Omit<EventDocument, 'runId' | 'eventId'>,
+    tail: Tail,
+    bodies: Omit<EventDocument, 'runId' | 'eventId'>[],
+    fence: Fence,
     session?: ClientSession
-  ): Promise<Event> {
-    const slot = await lastSlot(runId, session);
-    if (slot === null) {
+  ): Promise<Event[]> {
+    if (bodies.length === 0) return [];
+    if (tail.slot === null) {
       throw new EntityConflictError(
         `Run "${runId}" predates positional event IDs; finish or cancel it on the World version that created it`
       );
     }
-    const doc = stripUndefined({ ...body, runId, eventId: slotToEventId(slot + 1) }) as EventDocument;
+    const inBand = fence.kind === 'in-band';
+    const docs = bodies.map(
+      (body, i) =>
+        stripUndefined({
+          ...body,
+          runId,
+          eventId: slotToEventId(tail.slot! + i + 1),
+          seqInBand: tail.seqInBand + (inBand ? i + 1 : 0),
+        }) as EventDocument
+    );
     try {
-      await eventsCollection.insertOne(doc, { session });
+      if (docs.length === 1) {
+        await eventsCollection.insertOne(docs[0], { session });
+      } else {
+        await eventsCollection.insertMany(docs, { session });
+      }
     } catch (error) {
       if (isMongoDuplicateKeyError(error)) throw new SlotTaken();
       throw error;
     }
-    return toEvent(doc);
+    return docs.map(toEvent);
   }
 
-  /** Appends one event outside any transaction, retrying lost positions. */
+  /** Appends one out-of-band event outside any transaction, retrying lost positions. */
   async function appendEvent(
     runId: string,
     body: Omit<EventDocument, 'runId' | 'eventId'>
   ): Promise<Event> {
     for (let attempt = 0; attempt < SLOT_INSERT_MAX_ATTEMPTS; attempt++) {
       try {
-        return await insertAtNextSlot(runId, body);
+        const tail = await readTail(runId);
+        const [event] = await insertBlock(runId, tail, [body], OUT_OF_BAND);
+        return event;
       } catch (error) {
         if (!(error instanceof SlotTaken)) throw error;
         if (attempt >= SLOT_INSERT_IMMEDIATE_ATTEMPTS) {
@@ -375,32 +608,61 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     );
   }
 
+  function assertFence(runId: string, fence: Fence, tail: Tail): void {
+    if (fence.kind === 'in-band' && tail.seqInBand !== fence.expectedSeqInBand) {
+      throw supersededError(runId, fence.expectedSeqInBand, {
+        seq: tail.slot ?? 0,
+        seqInBand: tail.seqInBand,
+      });
+    }
+  }
+
   /**
-   * Applies `mutate` and appends the events it returns, atomically where the
-   * deployment allows. Inside a transaction a lost position aborts the whole
-   * attempt and it starts over; without one, the entity change has already
-   * committed, so only the event insert is retried.
+   * Checks the in-band fence (when fenced), applies `mutate`, and appends the
+   * events it returns, atomically where the deployment allows. Inside a
+   * transaction a lost position aborts the whole attempt and starts over;
+   * without one, only out-of-band writes are permitted.
    */
   async function commitWith<T>(
     runId: string,
-    mutate: (session?: ClientSession) => Promise<{ value: T; events: Omit<EventDocument, 'runId' | 'eventId'>[] }>
+    fence: Fence,
+    mutate: (
+      session?: ClientSession
+    ) => Promise<{ value: T; events: EventInsert[] }>
   ): Promise<{ value: T; events: Event[] }> {
     if (!supportsTransactions) {
+      if (fence.kind === 'in-band') throw standaloneFenceError();
       const { value, events } = await mutate(undefined);
       const appended: Event[] = [];
-      for (const body of events) appended.push(await appendEvent(runId, body));
+      for (const { runId: target = runId, ...body } of events) {
+        appended.push(await appendEvent(target, body));
+      }
       return { value, events: appended };
     }
     for (let attempt = 0; attempt < SLOT_INSERT_MAX_ATTEMPTS; attempt++) {
       try {
         return await atomically(async (session) => {
+          const tail = await readTail(runId, session);
+          assertFence(runId, fence, tail);
           const { value, events } = await mutate(session);
+          const otherEvents = events.filter((e) => e.runId && e.runId !== runId);
+          const ownEvents = events
+            .filter((e) => !e.runId || e.runId === runId)
+            .map(({ runId: _r, ...rest }) => rest);
           const appended: Event[] = [];
-          for (const body of events) appended.push(await insertAtNextSlot(runId, body, session));
+          for (const { runId: target, ...body } of otherEvents) {
+            const otherTail = await readTail(target!, session);
+            appended.push(...(await insertBlock(target!, otherTail, [body], OUT_OF_BAND, session)));
+          }
+          appended.push(...(await insertBlock(runId, tail, ownEvents, fence, session)));
           return { value, events: appended };
         });
       } catch (error) {
         if (!(error instanceof SlotTaken)) throw error;
+        if (attempt >= SLOT_INSERT_IMMEDIATE_ATTEMPTS) {
+          const delay = Math.min(40, 2 * 2 ** (attempt - SLOT_INSERT_IMMEDIATE_ATTEMPTS));
+          await new Promise((resolve) => setTimeout(resolve, Math.random() * delay));
+        }
       }
     }
     throw new WorkflowWorldError(
@@ -435,6 +697,67 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     if (run && !isTerminalWorkflowRunStatus(run.status)) return;
     await undo();
     throw new RunEnded();
+  }
+
+  /**
+   * Releases the hooks of a run that just ended: deletes each one, except a
+   * hook whose `tokenRetentionUntil` is still ahead, which keeps its token
+   * until then. Call it in the write that makes the run terminal.
+   */
+  async function sweepRunHooks(runId: string, now: Date, session?: ClientSession): Promise<void> {
+    await hooksCollection.deleteMany(
+      { runId, tokenRetentionUntil: { $not: { $gt: now } } },
+      { session }
+    );
+    await hooksCollection.updateMany(
+      { runId },
+      [{ $set: { releaseAt: '$tokenRetentionUntil' } }],
+      { session }
+    );
+  }
+
+  /** The hook holding `token`, with what `decideHookCreate` needs from its run. */
+  async function readTokenHolder(token: string, now: Date): Promise<TokenHolder | null> {
+    const hook = await hooksCollection.findOne(
+      { token, ...holdingToken(now) },
+      { projection: { runId: 1, hookId: 1 } }
+    );
+    if (!hook) return null;
+    const run = await runsCollection.findOne(
+      { runId: hook.runId },
+      { projection: { status: 1, specVersion: 1, workflowName: 1, deploymentId: 1 } }
+    );
+    return {
+      runId: hook.runId,
+      hookId: hook.hookId,
+      run: {
+        live: run !== null && !isTerminalWorkflowRunStatus(run.status),
+        status: run?.status,
+        specVersion: run?.specVersion,
+        workflowName: run?.workflowName,
+        deploymentId: run?.deploymentId,
+      },
+    };
+  }
+
+  /**
+   * Refuses a delivery to a hook its run no longer holds. When a takeover
+   * disposed the hook, the error names the token's current holder, so a
+   * caller resuming the hook follows the chain to its end.
+   */
+  async function refuseReceive(runId: string, hookId: string, token?: string): Promise<never> {
+    const disposals = await eventsCollection
+      .find({ runId, correlationId: hookId, eventType: 'hook_disposed' })
+      .toArray();
+    const by = forceClaimedBy(disposals.map(toEvent));
+    if (!by) throw new HookNotFoundError(hookId);
+    const claimedToken = token ?? by.token ?? '';
+    const holder = await readTokenHolder(claimedToken, new Date());
+    throw new HookForceClaimedError(
+      claimedToken,
+      holder?.runId ?? by.runId,
+      holder?.hookId ?? by.hookId
+    );
   }
 
   /**
@@ -479,7 +802,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         { runId },
         { $set: { status: 'cancelled', completedAt: now, updatedAt: now } }
       );
-      await hooksCollection.deleteMany({ runId });
+      await sweepRunHooks(runId, now);
       const run = await getRunById(runId);
       return { run: run ? filterRun(run, entityResolveData(resolveData)) : undefined };
     }
@@ -516,6 +839,13 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     );
     const now = new Date();
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+    if (
+      declaredInBandFence &&
+      !supportsTransactions &&
+      specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      throw standaloneFenceError();
+    }
     const run = {
       runId: effectiveRunId,
       deploymentId: eventData.deploymentId,
@@ -540,6 +870,9 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       correlationId: data.correlationId,
       eventData: storedEventData,
       specVersion,
+      seqInBand: isFencedRunModel(runModel(specVersion))
+        ? IN_BAND_SEQ_AT_RUN_CREATION
+        : undefined,
       createdAt: now,
     }) as EventDocument;
     try {
@@ -556,7 +889,276 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     return {
       event: filterEvent(toEvent(eventDoc), resolveData),
       run: filterRun(run, entityResolveData(resolveData)),
+      allocated: 1,
     };
+  }
+
+  async function appendStepOrWait9(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const refusal = spec9AppendRefusal(currentRun, data, fence);
+    if (refusal) throw refusal;
+
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId!;
+    const body: Omit<EventDocument, 'runId' | 'eventId'> = {
+      eventType: data.eventType,
+      correlationId,
+      eventData: 'eventData' in data ? data.eventData : undefined,
+      specVersion,
+      createdAt: at,
+    };
+
+    const { events } = await commitWith(runId, fence, async (session) => {
+      if (isStepOrWaitEvent(data.eventType) && SPEC9_NEEDS_LIVE_RUN.has(data.eventType)) {
+        await ensureRunAlive(runId, session, async () => {});
+      }
+
+      switch (data.eventType) {
+        case 'step_created': {
+          await stepsCollection.updateOne(
+            { runId, stepId: correlationId },
+            {
+              $setOnInsert: stripUndefined({
+                runId,
+                stepId: correlationId,
+                stepName: data.eventData.stepName,
+                status: 'pending',
+                input: data.eventData.input,
+                attempt: 0,
+                createdAt: at,
+                updatedAt: at,
+                specVersion,
+              }),
+            },
+            { upsert: true, session }
+          );
+          break;
+        }
+
+        case 'step_started': {
+          const existing = await stepsCollection.findOne(
+            { runId, stepId: correlationId },
+            { session }
+          );
+          const ed = (data.eventData ?? {}) as Record<string, unknown>;
+          const attempt =
+            stepStartAttempt(data) ?? (existing ? (existing.attempt ?? 0) + 1 : 1);
+          if (!existing) {
+            await stepsCollection.updateOne(
+              { runId, stepId: correlationId },
+              {
+                $setOnInsert: stripUndefined({
+                  runId,
+                  stepId: correlationId,
+                  stepName: typeof ed.stepName === 'string' ? ed.stepName : '',
+                  status: 'running',
+                  input: ed.input,
+                  attempt,
+                  startedAt: at,
+                  createdAt: at,
+                  updatedAt: at,
+                  specVersion,
+                }),
+              },
+              { upsert: true, session }
+            );
+          } else if (!isTerminalStepStatus(existing.status)) {
+            const set: Record<string, unknown> = {
+              status: 'running',
+              attempt,
+              startedAt: existing.startedAt ?? at,
+              updatedAt: at,
+            };
+            if (!existing.stepName && typeof ed.stepName === 'string') {
+              set.stepName = ed.stepName;
+            }
+            if (existing.input === undefined && ed.input !== undefined) {
+              set.input = ed.input;
+            }
+            await stepsCollection.updateOne(
+              { runId, stepId: correlationId, status: { $nin: TERMINAL_STEP } },
+              { $set: stripUndefined(set), $unset: { retryAfter: '' } },
+              { session }
+            );
+          }
+          break;
+        }
+
+        case 'step_retrying': {
+          const set: Record<string, unknown> = {
+            status: 'pending',
+            error: data.eventData.error,
+            updatedAt: at,
+          };
+          const unset: Record<string, ''> = {};
+          if (data.eventData.retryAfter) set.retryAfter = data.eventData.retryAfter;
+          else unset.retryAfter = '';
+          await stepsCollection.updateOne(
+            { runId, stepId: correlationId, status: { $nin: TERMINAL_STEP } },
+            {
+              $set: stripUndefined(set),
+              ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}),
+            },
+            { session }
+          );
+          break;
+        }
+
+        case 'step_completed': {
+          await stepsCollection.updateOne(
+            { runId, stepId: correlationId, status: { $nin: TERMINAL_STEP } },
+            {
+              $set: stripUndefined({
+                status: 'completed',
+                output: data.eventData.result,
+                completedAt: at,
+                updatedAt: at,
+              }),
+            },
+            { session }
+          );
+          break;
+        }
+
+        case 'step_failed': {
+          await stepsCollection.updateOne(
+            { runId, stepId: correlationId, status: { $nin: TERMINAL_STEP } },
+            {
+              $set: stripUndefined({
+                status: 'failed',
+                error: data.eventData.error,
+                completedAt: at,
+                updatedAt: at,
+              }),
+            },
+            { session }
+          );
+          break;
+        }
+
+        case 'wait_created': {
+          await waitsCollection.updateOne(
+            { runId, waitId: correlationId },
+            {
+              $setOnInsert: stripUndefined({
+                waitId: correlationId,
+                runId,
+                status: 'waiting',
+                resumeAt: data.eventData.resumeAt,
+                createdAt: at,
+                updatedAt: at,
+                specVersion,
+              }),
+            },
+            { upsert: true, session }
+          );
+          break;
+        }
+
+        case 'wait_completed': {
+          await waitsCollection.updateOne(
+            { runId, waitId: correlationId },
+            {
+              $set: {
+                status: 'completed',
+                completedAt: at,
+                updatedAt: at,
+              },
+            },
+            { session }
+          );
+          break;
+        }
+      }
+
+      return { value: undefined, events: [body] };
+    });
+
+    // An outcome may settle after its run ended. The purge re-reads the run
+    // after this commit, so a run that ended after `currentRun` was read is
+    // caught too.
+    if (
+      !(isStepOrWaitEvent(data.eventType) && SPEC9_NEEDS_LIVE_RUN.has(data.eventType)) &&
+      (isTerminalWorkflowRunStatus(currentRun.status) ||
+        purgesUserDataOnFinish(currentRun.attributes))
+    ) {
+      await purgeRunIfRequested(runId);
+    }
+
+    const skipped = await reportSkipped(runId, events[0].eventId, eventCount, resolveData);
+    return {
+      event: filterEvent(events[0], resolveData),
+      allocated: events.length,
+      ...(skipped ?? {}),
+    } as EventResult;
+  }
+
+  /**
+   * A spec 10 rate write. Inside the write's transaction the slot is decided
+   * from the key's `tat`, and the new one stored with the event only if the
+   * key still holds the one read; otherwise the commit starts over and
+   * decides again.
+   */
+  async function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): Promise<EventResult> {
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId;
+    const callEvents = correlationId
+      ? (await eventsCollection.find({ runId, correlationId }).toArray()).map(toEvent)
+      : [];
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+
+    const { events } = await commitWith(runId, fence, async (session) => {
+      await ensureRunAlive(runId, session, async () => {});
+      const stored =
+        plan.kind === 'reserve'
+          ? await rateLimitsCollection.findOne({ _id: plan.call.key }, { session })
+          : null;
+      const { event: rate, reserved } = decideRateWrite(plan, stored?.tatUs, Date.now(), at);
+      if (reserved) {
+        try {
+          if (stored) {
+            const { matchedCount } = await rateLimitsCollection.updateOne(
+              { _id: reserved.key, tatUs: stored.tatUs },
+              { $set: { tatUs: reserved.tatUs } },
+              { session }
+            );
+            if (matchedCount === 0) throw new SlotTaken();
+          } else {
+            await rateLimitsCollection.insertOne({ _id: reserved.key, tatUs: reserved.tatUs }, { session });
+          }
+        } catch (error) {
+          if (isMongoDuplicateKeyError(error)) throw new SlotTaken();
+          throw error;
+        }
+      }
+      return {
+        value: undefined,
+        events: [{ ...rate, correlationId, specVersion, createdAt: at }],
+      };
+    });
+
+    const event = events[0];
+    const skipped = await reportSkipped(runId, event.eventId, eventCount, resolveData);
+    return {
+      event: filterEvent(event, resolveData),
+      allocated: 1,
+      ...(skipped ?? {}),
+    } as EventResult;
   }
 
   async function createEvent(
@@ -564,23 +1166,8 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     data: AnyEventRequest,
     params?: CreateEventParams
   ): Promise<EventResult> {
-    try {
-      return await applyEvent(runId, data, params);
-    } catch (error) {
-      if (!(error instanceof RunEnded)) throw error;
-      // Replayed against the ended run, the write is refused the way the
-      // read that admitted it would have refused it.
-      return applyEvent(runId, data, params);
-    }
-  }
-
-  async function applyEvent(
-    runId: string | null,
-    data: AnyEventRequest,
-    params?: CreateEventParams
-  ): Promise<EventResult> {
+    const fence = parseFence(data, params);
     const resolveData: EventsResolveData = params?.resolveData ?? 'all';
-    const entityRD = entityResolveData(resolveData);
     if (data.eventType === 'run_created') {
       return createRunEvent(runId, data, resolveData);
     }
@@ -595,38 +1182,172 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     ) {
       throw new WorkflowWorldError(`${data.eventType} requires a correlationId`, { status: 400 });
     }
+    if (!supportsTransactions && fence.kind === 'in-band') {
+      throw standaloneFenceError();
+    }
 
     const now = new Date();
+    return refuseStaleFirst(runId, fence, () => readSnapshot(runId), async () => {
+      try {
+        return await applyEvent(runId, data, fence, now, params);
+      } catch (error) {
+        if (!(error instanceof RunEnded)) throw error;
+        // Replayed against the ended run, the write is refused the way the
+        // read that admitted it would have refused it.
+        return applyEvent(runId, data, fence, now, params);
+      }
+    });
+  }
+
+  async function applyEvent(
+    runId: string,
+    data: AnyEventRequest,
+    fence: Fence,
+    now: Date,
+    params?: CreateEventParams
+  ): Promise<EventResult> {
+    const resolveData: EventsResolveData = params?.resolveData ?? 'all';
+    const entityRD = entityResolveData(resolveData);
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
     let currentRun = await getRunById(runId);
 
     // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
+    // carries what it takes to create the run here. Create and start in one
+    // transaction so a 412 cannot leave run_created behind. A standalone
+    // server has no transaction, so an in-band start is refused before any
+    // write; an unfenced start still undoes a partial insert.
     if (data.eventType === 'run_started' && !currentRun && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+        const refusal = resilientStartRefusal(runId, specVersion, fence);
+        if (refusal) throw refusal;
+        const validationError = validateUlidTimestamp(runId, 'wrun_');
+        if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
+        validateAttributeChanges(
+          Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+          { allowReservedAttributes: startData.allowReservedAttributes === true }
+        );
+        if (requiresNewerWorld(specVersion)) {
+          throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+        }
+        const model = runModel(specVersion);
+        const fence9 = fenceFor(model, fence);
+        if (!supportsTransactions && fence9.kind === 'in-band') {
+          throw standaloneFenceError();
+        }
+        const at = eventTime(fence9, params, now);
+        const fenced = isFencedRunModel(model);
+        const createdEventData = {
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          input: startData.input,
+          executionContext: startData.executionContext,
+          attributes: startData.attributes,
+          allowReservedAttributes: startData.allowReservedAttributes,
+          encryptionPublicKey: startData.encryptionPublicKey,
+        };
+        const run = {
+          runId,
+          deploymentId: startData.deploymentId,
+          workflowName: startData.workflowName,
+          status: 'running',
+          specVersion,
+          executionContext: startData.executionContext,
+          input: startData.input,
+          attributes: startData.attributes ?? {},
+          createdAt: now,
+          updatedAt: at,
+          startedAt: at,
+        } as WorkflowRun;
+        const createdDoc = stripUndefined({
+          runId,
+          eventId: slotToEventId(FIRST_EVENT_SLOT),
+          eventType: 'run_created',
+          eventData: createdEventData,
+          specVersion,
+          seqInBand: fenced ? IN_BAND_SEQ_AT_RUN_CREATION : undefined,
+          createdAt: at,
+        }) as EventDocument;
+        const startedDoc = stripUndefined({
+          runId,
+          eventId: slotToEventId(FIRST_EVENT_SLOT + 1),
+          eventType: 'run_started',
+          specVersion,
+          seqInBand: fenced
+            ? IN_BAND_SEQ_AT_RUN_CREATION + (fence9.kind === 'in-band' ? 1 : 0)
+            : undefined,
+          createdAt: at,
+        }) as EventDocument;
+        const runDoc = stripUndefined({ ...run }) as WorkflowRunDocument;
+
+        const assertOpen = async (session?: ClientSession): Promise<void> => {
+          const existing = await runsCollection.findOne({ runId }, { session });
+          if (existing) throw new ResilientLostRace();
+          if (fence9.kind !== 'in-band') return;
+          const tail = await readTail(runId, session);
+          const hasEvents = tail.slot !== null && tail.slot >= FIRST_EVENT_SLOT;
+          const currentIb = hasEvents ? tail.seqInBand : IN_BAND_SEQ_AT_RUN_CREATION;
+          if (currentIb !== fence9.expectedSeqInBand) {
+            throw supersededError(runId, fence9.expectedSeqInBand, {
+              seq: hasEvents ? (tail.slot as number) : 0,
+              seqInBand: currentIb,
+            });
+          }
+        };
+
         try {
-          await createRunEvent(
+          if (supportsTransactions) {
+            await atomically(async (session) => {
+              await assertOpen(session);
+              // Fresh copies: withTransaction may run the callback again, and
+              // insertOne stamps `_id` onto the document it is given.
+              await runsCollection.insertOne(stripUndefined({ ...run }) as WorkflowRunDocument, {
+                session,
+              });
+              await eventsCollection.insertOne(stripUndefined({ ...createdDoc }), { session });
+              await eventsCollection.insertOne(stripUndefined({ ...startedDoc }), { session });
+            });
+          } else {
+            let runInserted = false;
+            let createdInserted = false;
+            try {
+              await assertOpen();
+              await runsCollection.insertOne(runDoc);
+              runInserted = true;
+              await eventsCollection.insertOne(createdDoc);
+              createdInserted = true;
+              await eventsCollection.insertOne(startedDoc);
+            } catch (error) {
+              if (runInserted) {
+                if (createdInserted) {
+                  await eventsCollection.deleteOne({ runId, eventId: createdDoc.eventId });
+                }
+                await runsCollection.deleteOne({ runId });
+              }
+              throw error;
+            }
+          }
+          const event = toEvent(startedDoc);
+          const skipped = await reportSkipped(
             runId,
-            {
-              eventType: 'run_created',
-              specVersion,
-              eventData: {
-                deploymentId: startData.deploymentId,
-                workflowName: startData.workflowName,
-                input: startData.input,
-                executionContext: startData.executionContext,
-                attributes: startData.attributes,
-                allowReservedAttributes: startData.allowReservedAttributes,
-                encryptionPublicKey: startData.encryptionPublicKey,
-              },
-            },
+            event.eventId,
+            params?.eventCount,
             resolveData
           );
+          // Creation is synthesized for the missing run; allocated counts only
+          // the run_started this request appended (matches starter).
+          return {
+            event: filterEvent(event, resolveData),
+            run: filterRun(run, entityRD),
+            allocated: 1,
+            ...(skipped ?? {}),
+          } as EventResult;
         } catch (error) {
-          if (!EntityConflictError.is(error)) throw error;
+          if (!(error instanceof ResilientLostRace) && !isMongoDuplicateKeyError(error)) {
+            throw error;
+          }
+          currentRun = await getRunById(runId);
         }
-        currentRun = await getRunById(runId);
       }
     }
 
@@ -634,14 +1355,16 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
     if (requiresNewerWorld(currentRun.specVersion)) {
       throw new RunNotSupportedError(currentRun.specVersion as number, SPEC_VERSION_CURRENT);
     }
-    if (isLegacySpecVersion(currentRun.specVersion)) {
+
+    const model = runModel(currentRun.specVersion);
+    if (model === 'legacy') {
       return handleLegacyEvent(runId, data, resolveData);
     }
-    if ((currentRun.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) {
+    if (model === 'pre-slot') {
       // Written before positional event IDs: its log cannot be extended.
       if (data.eventType === 'run_cancelled') {
         if (currentRun.status === 'cancelled') {
-          return { run: filterRun(currentRun, entityResolveData(resolveData)) };
+          return { run: filterRun(currentRun, entityRD) };
         }
         if (isTerminalWorkflowRunStatus(currentRun.status)) {
           throw new EntityConflictError(
@@ -655,6 +1378,25 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       );
     }
 
+    const fence9 = fenceFor(model, fence);
+    const at = eventTime(fence9, params, now);
+
+    if (isRateEventType(data.eventType)) {
+      return appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount);
+    }
+
+    if (model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)) {
+      return appendStepOrWait9(
+        currentRun,
+        data,
+        fence9,
+        at,
+        specVersion,
+        resolveData,
+        params?.eventCount
+      );
+    }
+
     const runIsTerminal = isTerminalWorkflowRunStatus(currentRun.status);
     const lazyStepStart =
       data.eventType === 'step_started' && isChildEntityCreationEvent(data);
@@ -664,24 +1406,36 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       correlationId: data.correlationId,
       eventData: 'eventData' in data ? data.eventData : undefined,
       specVersion,
-      createdAt: now,
+      createdAt: at,
     };
 
     const finish = async (
       event: Event,
-      entities: Omit<EventResult, 'event'> = {}
+      entities: Omit<EventResult, 'event'> = {},
+      allocated = 1
     ): Promise<EventResult> => {
       const skipped = await reportSkipped(runId, event.eventId, params?.eventCount, resolveData);
-      return { ...entities, event: filterEvent(event, resolveData), ...(skipped ?? {}) } as EventResult;
+      return {
+        ...entities,
+        event: filterEvent(event, resolveData),
+        allocated,
+        ...(skipped ?? {}),
+      } as EventResult;
     };
 
     // =========================================================================
     // Terminal run guards
     // =========================================================================
     if (runIsTerminal) {
+      const purged = isTerminalRunEventType(data.eventType)
+        ? await purgeRunIfRequested(runId)
+        : undefined;
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
-        const event = await appendEvent(runId, body);
-        return finish(event, { run: filterRun(currentRun, entityRD) });
+        const { events } = await commitWith(runId, fence9, async () => ({
+          value: undefined,
+          events: [body],
+        }));
+        return finish(events[0], { run: filterRun(purged ?? currentRun, entityRD) }, events.length);
       }
       if (data.eventType === 'run_started') {
         throw new RunExpiredError(
@@ -735,12 +1489,15 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       // =======================================================================
       case 'run_started': {
         if (currentRun.status === 'running') {
-          return { run: filterRun(currentRun, entityRD) } as EventResult;
+          if (fence9.kind === 'in-band') {
+            assertFence(runId, fence9, await readTail(runId));
+          }
+          return { run: filterRun(currentRun, entityRD), allocated: 0 } as EventResult;
         }
-        const { value: run, events } = await commitWith(runId, async (session) => {
+        const { value: run, events } = await commitWith(runId, fence9, async (session) => {
           const updated = await runsCollection.findOneAndUpdate(
             { runId, status: 'pending' },
-            [{ $set: { status: 'running', startedAt: { $ifNull: ['$startedAt', now] }, updatedAt: now } }],
+            [{ $set: { status: 'running', startedAt: { $ifNull: ['$startedAt', at] }, updatedAt: at } }],
             { returnDocument: 'after', session }
           );
           return {
@@ -757,15 +1514,18 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
               latest.status
             );
           }
-          return { run: filterRun(latest, entityRD) } as EventResult;
+          if (fence9.kind === 'in-band') {
+            assertFence(runId, fence9, await readTail(runId));
+          }
+          return { run: filterRun(latest, entityRD), allocated: 0 } as EventResult;
         }
-        return finish(events[0], { run: filterRun(run, entityRD) });
+        return finish(events[0], { run: filterRun(run, entityRD) }, events.length);
       }
 
       case 'run_completed':
       case 'run_failed':
       case 'run_cancelled': {
-        const changes: Record<string, unknown> = { completedAt: now, updatedAt: now };
+        const changes: Record<string, unknown> = { completedAt: at, updatedAt: at };
         if (data.eventType === 'run_completed') {
           Object.assign(changes, { status: 'completed', output: data.eventData.output });
         } else if (data.eventType === 'run_failed') {
@@ -777,7 +1537,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         } else {
           changes.status = 'cancelled';
         }
-        const { value: run, events } = await commitWith(runId, async (session) => {
+        const { value: run, events } = await commitWith(runId, fence9, async (session) => {
           const updated = await runsCollection.findOneAndUpdate(
             { runId, status: { $nin: TERMINAL_RUN } },
             { $set: stripUndefined(changes) },
@@ -785,7 +1545,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           );
           if (updated) {
             // A run that ended releases its hook tokens and its waits.
-            await hooksCollection.deleteMany({ runId }, { session });
+            await sweepRunHooks(runId, new Date(), session);
             await waitsCollection.deleteMany({ runId }, { session });
           }
           return {
@@ -796,13 +1556,14 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         if (!run) {
           const latest = (await getRunById(runId))!;
           if (data.eventType === 'run_cancelled' && latest.status === 'cancelled') {
-            return createEvent(runId, data, params);
+            return applyEvent(runId, data, fence, now, params);
           }
           throw new EntityConflictError(
             `Cannot transition run from terminal state "${latest.status}"`
           );
         }
-        return finish(events[0], { run: filterRun(run, entityRD) });
+        const purged = await purgeRunIfRequested(runId);
+        return finish(events[0], { run: filterRun(purged ?? run, entityRD) }, events.length);
       }
 
       case 'attr_set': {
@@ -822,28 +1583,28 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
         for (let attempt = 0; attempt < ATTR_SET_MAX_ATTEMPTS; attempt++) {
           // Compare-and-set on a version counter, so two writers cannot both
           // apply their changes to the same starting set.
-          const version = await runsCollection.findOne(
-            { runId },
-            { projection: { attributesVersion: 1, attributes: 1, status: 1 } }
-          );
-          if (!version) throw new WorkflowRunNotFoundError(runId);
-          if (isTerminalWorkflowRunStatus(version.status)) {
-            throw new EntityConflictError(
-              `Cannot set attributes on run in terminal state "${version.status}"`
+          const { value: run, events } = await commitWith(runId, fence9, async (session) => {
+            const version = await runsCollection.findOne(
+              { runId },
+              { projection: { attributesVersion: 1, attributes: 1, status: 1 }, session }
             );
-          }
-          const existing = (version.attributes as Record<string, string> | undefined) ?? {};
-          validateAttributeChanges(changes, {
-            existingKeys: Object.keys(existing),
-            allowReservedAttributes: allowReservedAttributes === true,
-          });
-          const attributes = applyAttributeChanges(existing, changes);
-          if (Object.keys(attributes).length > ATTRIBUTE_MAX_PER_RUN) {
-            throw new AttributeValidationError(
-              `Run attribute count would exceed limit ${ATTRIBUTE_MAX_PER_RUN}`
-            );
-          }
-          const { value: run, events } = await commitWith(runId, async (session) => {
+            if (!version) throw new WorkflowRunNotFoundError(runId);
+            if (isTerminalWorkflowRunStatus(version.status)) {
+              throw new EntityConflictError(
+                `Cannot set attributes on run in terminal state "${version.status}"`
+              );
+            }
+            const existing = (version.attributes as Record<string, string> | undefined) ?? {};
+            validateAttributeChanges(changes, {
+              existingKeys: Object.keys(existing),
+              allowReservedAttributes: allowReservedAttributes === true,
+            });
+            const attributes = applyAttributeChanges(existing, changes);
+            if (Object.keys(attributes).length > ATTRIBUTE_MAX_PER_RUN) {
+              throw new AttributeValidationError(
+                `Run attribute count would exceed limit ${ATTRIBUTE_MAX_PER_RUN}`
+              );
+            }
             const updated = await runsCollection.findOneAndUpdate(
               {
                 runId,
@@ -853,7 +1614,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
                     ? { $exists: false }
                     : version.attributesVersion,
               },
-              { $set: { attributes, updatedAt: now }, $inc: { attributesVersion: 1 } },
+              { $set: { attributes, updatedAt: at }, $inc: { attributesVersion: 1 } },
               { returnDocument: 'after', session }
             );
             return {
@@ -861,7 +1622,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
               events: updated ? [body] : [],
             };
           });
-          if (run) return finish(events[0], { run: filterRun(run, entityRD) });
+          if (run) return finish(events[0], { run: filterRun(run, entityRD) }, events.length);
         }
         throw new WorkflowWorldError(
           `Could not apply attributes to run "${runId}" under contention`,
@@ -881,17 +1642,17 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           status: 'pending',
           input: data.eventData.input,
           attempt: 0,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: at,
+          updatedAt: at,
           specVersion,
         };
         try {
-          const { events } = await commitWith(runId, async (session) => {
+          const { events } = await commitWith(runId, fence9, async (session) => {
             await stepsCollection.insertOne(stripUndefined(step) as StepDocument, { session });
             await ensureRunAlive(runId, session, () => stepsCollection.deleteOne({ runId, stepId }));
             return { value: undefined, events: [body] };
           });
-          return finish(events[0], { step: filterStep(step, entityRD) });
+          return finish(events[0], { step: filterStep(step, entityRD) }, events.length);
         } catch (error) {
           if (isMongoDuplicateKeyError(error)) {
             throw new EntityConflictError(`Step "${stepId}" already exists`);
@@ -947,13 +1708,13 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
             status: 'running',
             input: lazyInput,
             attempt: 1,
-            startedAt: now,
-            createdAt: now,
-            updatedAt: now,
+            startedAt: at,
+            createdAt: at,
+            updatedAt: at,
             specVersion,
           };
           try {
-            const { events } = await commitWith(runId, async (session) => {
+            const { events } = await commitWith(runId, fence9, async (session) => {
               await stepsCollection.insertOne(stripUndefined(step) as StepDocument, { session });
               await ensureRunAlive(runId, session, () => stepsCollection.deleteOne({ runId, stepId }));
               return {
@@ -968,7 +1729,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
                 ],
               };
             });
-            return finish(events[1], { step: filterStep(step, entityRD), stepCreated: true });
+            return finish(events[1], { step: filterStep(step, entityRD), stepCreated: true }, events.length);
           } catch (error) {
             if (isMongoDuplicateKeyError(error)) {
               throw new EntityConflictError(`Step "${stepId}" already created`);
@@ -977,7 +1738,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           }
         }
 
-        const { value: step, events } = await commitWith(runId, async (session) => {
+        const { value: step, events } = await commitWith(runId, fence9, async (session) => {
           const before = await stepsCollection.findOneAndUpdate(
             {
               runId,
@@ -990,8 +1751,8 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
                 $set: {
                   status: 'running',
                   attempt: { $add: [{ $ifNull: ['$attempt', 0] }, 1] },
-                  startedAt: { $ifNull: ['$startedAt', now] },
-                  updatedAt: now,
+                  startedAt: { $ifNull: ['$startedAt', at] },
+                  updatedAt: at,
                 },
               },
               { $unset: 'retryAfter' },
@@ -1004,8 +1765,8 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
             ...kept,
             status: 'running',
             attempt: (kept.attempt ?? 0) + 1,
-            startedAt: kept.startedAt ?? now,
-            updatedAt: now,
+            startedAt: kept.startedAt ?? at,
+            updatedAt: at,
           };
           // Another delivery may have started the step since `existing` was
           // read, so the undo takes back only this update: its attempt, and
@@ -1033,20 +1794,20 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           return { value: started, events: [startedBody] };
         });
         if (!step) return stepNotUpdated(stepId);
-        return finish(events[0], { step: filterStep(step, entityRD) });
+        return finish(events[0], { step: filterStep(step, entityRD) }, events.length);
       }
 
       case 'step_completed':
       case 'step_failed':
       case 'step_retrying': {
         const stepId = data.correlationId;
-        const set: Record<string, unknown> = { updatedAt: now };
+        const set: Record<string, unknown> = { updatedAt: at };
         const unset: Record<string, ''> = {};
         const filter: Document = { runId, stepId, status: { $nin: TERMINAL_STEP } };
         if (data.eventType === 'step_completed') {
-          Object.assign(set, { status: 'completed', output: data.eventData.result, completedAt: now });
+          Object.assign(set, { status: 'completed', output: data.eventData.result, completedAt: at });
         } else if (data.eventType === 'step_failed') {
-          Object.assign(set, { status: 'failed', error: data.eventData.error, completedAt: now });
+          Object.assign(set, { status: 'failed', error: data.eventData.error, completedAt: at });
         } else {
           Object.assign(set, { status: 'pending', error: data.eventData.error });
           if (data.eventData.retryAfter) set.retryAfter = data.eventData.retryAfter;
@@ -1055,7 +1816,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           // but a retry schedules more work, which an ended run never runs.
           if (runIsTerminal) filter.status = 'running';
         }
-        const { value: step, events } = await commitWith(runId, async (session) => {
+        const { value: step, events } = await commitWith(runId, fence9, async (session) => {
           const updated = await stepsCollection.findOneAndUpdate(
             filter,
             {
@@ -1082,7 +1843,20 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           }
           return stepNotUpdated(stepId);
         }
-        return finish(events[0], { step: filterStep(step, entityRD) });
+        // A step still running when its run ended may settle afterwards. The
+        // purge re-reads the run, so a run that ended after `currentRun` was
+        // read is caught too.
+        if (
+          (runIsTerminal || purgesUserDataOnFinish(currentRun.attributes)) &&
+          (await purgeRunIfRequested(runId))
+        ) {
+          return finish(
+            events[0],
+            { step: filterStep((await getStepById(runId, stepId))!, entityRD) },
+            events.length
+          );
+        }
+        return finish(events[0], { step: filterStep(step, entityRD) }, events.length);
       }
 
       // =======================================================================
@@ -1091,74 +1865,205 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       case 'hook_created': {
         const hookId = data.correlationId;
         const { token } = data.eventData;
-        const conflict = async (owner: Hook | null) => {
-          if (owner && owner.hookId === hookId && owner.runId === runId) {
+        if (data.eventData.force === true && declaredInBandFence && !supportsTransactions) {
+          throw standaloneFenceError();
+        }
+        // Without a transaction a takeover cannot be ordered against a
+        // delivery to the victim, so a forced create is an ordinary one.
+        const force = data.eventData.force === true && supportsTransactions;
+        const { tokenRetentionUntil } = data.eventData;
+        // A replay whose hook another run has since taken over must not take
+        // the token back.
+        if (
+          await eventsCollection.findOne(
+            { runId, correlationId: hookId, eventType: 'hook_created' },
+            { projection: { _id: 1 } }
+          )
+        ) {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
+          const wallNow = new Date();
+          const holder = await readTokenHolder(token, wallNow);
+          const decision = decideHookCreate({ runId, hookId, force }, holder);
+          if (decision.kind === 'duplicate') {
             throw new EntityConflictError(`Hook "${hookId}" already created`);
           }
-          const event = await appendEvent(runId, {
-            ...body,
-            eventType: 'hook_conflict',
-            eventData: { token, conflictingRunId: owner?.runId },
-          });
-          return finish(event);
-        };
-        const owner = await hooksCollection.findOne({ token });
-        if (owner) return conflict(cleanMongoDoc(owner) as Hook);
-        const hook: Hook = {
-          runId,
-          hookId,
-          token,
-          metadata: data.eventData.metadata,
-          ownerId: 'mongodb-owner',
-          projectId: 'mongodb-project',
-          environment: 'development',
-          createdAt: now,
-          specVersion,
-          isWebhook: data.eventData.isWebhook,
-          isSystem: data.eventData.isSystem,
-        };
-        try {
-          const { events } = await commitWith(runId, async (session) => {
-            await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
-            await ensureRunAlive(runId, session, () => hooksCollection.deleteOne({ hookId, runId }));
-            return { value: undefined, events: [body] };
-          });
-          return finish(events[0], { hook: filterHook(hook, entityRD) });
-        } catch (error) {
-          if (!isMongoDuplicateKeyError(error)) throw error;
-          const raced = await hooksCollection.findOne({ token });
-          return conflict(raced ? (cleanMongoDoc(raced) as Hook) : null);
+          if (decision.kind === 'conflict') {
+            const { value: committed, events } = await commitWith(runId, fence9, async (session) => {
+              if (
+                await eventsCollection.findOne(
+                  { runId, correlationId: hookId, eventType: 'hook_created' },
+                  { projection: { _id: 1 }, session }
+                )
+              ) {
+                throw new EntityConflictError(`Hook "${hookId}" already created`);
+              }
+              const stillHeld = await hooksCollection.findOne(
+                { hookId: holder!.hookId, token, ...holdingToken(wallNow) },
+                { projection: { _id: 1 }, session }
+              );
+              if (!stillHeld) return { value: false, events: [] };
+              await ensureRunAlive(runId, session, async () => undefined);
+              return {
+                value: true,
+                events: [
+                  {
+                    ...body,
+                    eventType: 'hook_conflict',
+                    eventData: {
+                      token,
+                      conflictingRunId: decision.conflictingRunId,
+                      ...(decision.forceRefusedReason && {
+                        forceRefusedReason: decision.forceRefusedReason,
+                      }),
+                    },
+                  },
+                ],
+              };
+            });
+            if (committed) return finish(events[0], {}, events.length);
+            await lostRoundBackoff(attempt);
+            continue;
+          }
+          const hook: Hook = {
+            runId,
+            hookId,
+            token,
+            metadata: data.eventData.metadata,
+            ownerId: 'mongodb-owner',
+            projectId: 'mongodb-project',
+            environment: 'development',
+            createdAt: at,
+            specVersion,
+            isWebhook: data.eventData.isWebhook,
+            isSystem: data.eventData.isSystem,
+            // Stored as a Date: the sweep and reads compare it with $gt, which
+            // never matches a string.
+            tokenRetentionUntil: tokenRetentionUntil && new Date(tokenRetentionUntil),
+            ...(decision.kind === 'takeover' && { claimedFrom: decision.claimedFrom }),
+          };
+          const events: EventInsert[] = [];
+          if (decision.kind === 'takeover') {
+            const { victim, claimedFrom } = decision;
+            if (victim.live) {
+              events.push({
+                runId: victim.runId,
+                eventType: 'hook_disposed',
+                correlationId: victim.hookId,
+                eventData: { token, forceClaimedBy: { runId, hookId } },
+                specVersion: holder?.run.specVersion ?? specVersion,
+                createdAt: at,
+              });
+            }
+            events.push({
+              ...body,
+              eventData: { ...data.eventData, forceClaimedFrom: claimedFrom },
+            });
+          } else {
+            events.push(body);
+          }
+          try {
+            const { value: committed, events: appended } = await commitWith(
+              runId,
+              fence9,
+              async (session) => {
+                if (
+                  await eventsCollection.findOne(
+                    { runId, correlationId: hookId, eventType: 'hook_created' },
+                    { projection: { _id: 1 }, session }
+                  )
+                ) {
+                  throw new EntityConflictError(`Hook "${hookId}" already created`);
+                }
+                if (decision.kind === 'takeover') {
+                  // The victim still holds the token, and has neither ended
+                  // (if it was live) nor lapsed (if it was retained).
+                  const { victim } = decision;
+                  const removed = await hooksCollection.findOneAndDelete(
+                    {
+                      hookId: victim.hookId,
+                      runId: victim.runId,
+                      token,
+                      ...(victim.live
+                        ? { releaseAt: { $exists: false } }
+                        : holdingToken(wallNow)),
+                    },
+                    { session }
+                  );
+                  if (!removed) return { value: false, events: [] };
+                } else {
+                  // A retained hook whose retention ran out still occupies the
+                  // unique token index until this, or the TTL monitor, deletes it.
+                  await hooksCollection.deleteOne(
+                    { token, releaseAt: { $lte: wallNow } },
+                    { session }
+                  );
+                }
+                await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
+                await ensureRunAlive(runId, session, () =>
+                  hooksCollection.deleteOne({ hookId, runId })
+                );
+                return { value: true, events };
+              }
+            );
+            if (committed) {
+              const allocated = appended.filter((event) => event.runId === runId).length;
+              return finish(appended.at(-1)!, { hook: filterHook(hook, entityRD) }, allocated);
+            }
+          } catch (error) {
+            // Another create took the token or this hookId first: decide again.
+            if (!isMongoDuplicateKeyError(error)) throw error;
+          }
+          await lostRoundBackoff(attempt);
         }
+        throw new WorkflowWorldError(
+          `Could not create hook "${hookId}" for token under contention`,
+          { status: 503 }
+        );
       }
 
       case 'hook_received': {
-        const hook = await hooksCollection.findOne({ hookId: data.correlationId, runId });
-        if (!hook) throw new HookNotFoundError(data.correlationId);
-        const { events } = await commitWith(runId, async (session) => {
-          // Re-checked in the commit, so a delivery inside a transaction cannot
-          // land after the disposal it races.
-          if (session) {
-            const stillThere = await hooksCollection.findOne(
-              { hookId: data.correlationId, runId },
-              { session }
+        const hookId = data.correlationId;
+        // Without a transaction this is check-then-append: a delivery can
+        // land after a concurrent terminal transition.
+        if (runIsTerminal) return refuseReceive(runId, hookId, data.eventData.token);
+        const { value: held, events } = await commitWith(runId, fence9, async (session) => {
+          if (!session) {
+            const hook = await hooksCollection.findOne(
+              { hookId, runId },
+              { projection: { _id: 1 } }
             );
-            if (!stillThere) throw new HookNotFoundError(data.correlationId);
+            return { value: hook !== null, events: hook ? [body] : [] };
           }
-          return { value: undefined, events: [body] };
+          // A write, not a read: a takeover or sweep that deletes or retains
+          // this hook write-conflicts with it, so the delivery lands before
+          // the disposal or is refused after it.
+          const { matchedCount } = await hooksCollection.updateOne(
+            { hookId, runId },
+            { $inc: { receiveWrites: 1 } },
+            { session }
+          );
+          if (matchedCount === 0) return { value: false, events: [] };
+          await ensureRunAlive(runId, session, async () => undefined);
+          return { value: true, events: [body] };
         });
-        return finish(events[0]);
+        if (!held) return refuseReceive(runId, hookId, data.eventData.token);
+        return finish(events[0], {}, events.length);
       }
 
       case 'hook_disposed': {
-        const { value: removed, events } = await commitWith(runId, async (session) => {
+        if (runIsTerminal) throw new HookNotFoundError(data.correlationId);
+        const { value: removed, events } = await commitWith(runId, fence9, async (session) => {
+          // A retained hook belongs to an ended run, which disposes nothing.
           const deleted = await hooksCollection.findOneAndDelete(
-            { hookId: data.correlationId, runId },
+            { hookId: data.correlationId, runId, releaseAt: { $exists: false } },
             { session }
           );
           return { value: deleted, events: deleted ? [body] : [] };
         });
         if (!removed) throw new HookNotFoundError(data.correlationId);
-        return finish(events[0]);
+        return finish(events[0], {}, events.length);
       }
 
       // =======================================================================
@@ -1171,17 +2076,17 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           runId,
           status: 'waiting',
           resumeAt: data.eventData.resumeAt,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: at,
+          updatedAt: at,
           specVersion,
         };
         try {
-          const { events } = await commitWith(runId, async (session) => {
+          const { events } = await commitWith(runId, fence9, async (session) => {
             await waitsCollection.insertOne(stripUndefined(wait) as WaitDocument, { session });
             await ensureRunAlive(runId, session, () => waitsCollection.deleteOne({ runId, waitId }));
             return { value: undefined, events: [body] };
           });
-          return finish(events[0], { wait });
+          return finish(events[0], { wait }, events.length);
         } catch (error) {
           if (isMongoDuplicateKeyError(error)) {
             throw new EntityConflictError(`Wait "${waitId}" already exists`);
@@ -1192,10 +2097,10 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
 
       case 'wait_completed': {
         const waitId = data.correlationId;
-        const { value: wait, events } = await commitWith(runId, async (session) => {
+        const { value: wait, events } = await commitWith(runId, fence9, async (session) => {
           const updated = await waitsCollection.findOneAndUpdate(
             { runId, waitId, status: 'waiting' },
-            { $set: { status: 'completed', completedAt: now, updatedAt: now } },
+            { $set: { status: 'completed', completedAt: at, updatedAt: at } },
             { returnDocument: 'after', session }
           );
           return {
@@ -1210,7 +2115,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
           }
           throw new EntityConflictError(`Wait "${waitId}" already completed`);
         }
-        return finish(events[0], { wait });
+        return finish(events[0], { wait }, events.length);
       }
 
       default:
@@ -1252,7 +2157,7 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       async get(id: string, params?: GetWorkflowRunParams) {
         const run = await getRunById(id);
         if (!run) throw new WorkflowRunNotFoundError(id);
-        return filterRun(run, params?.resolveData) as any;
+        return filterRun((await purgedOnRead(run)) ?? run, params?.resolveData) as any;
       },
 
       async list(params?: ListWorkflowRunsParams) {
@@ -1330,7 +2235,12 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
       },
 
       async list(params: ListEventsParams) {
-        return listEventPage({ runId: params.runId }, params, 10000);
+        const snapshot = await readSnapshot(params.runId);
+        const page = await listEventPage({ runId: params.runId }, params, 10000);
+        return {
+          ...page,
+          ...(snapshot ? { snapshot } : {}),
+        };
       },
 
       async listByCorrelationId(params: ListEventsByCorrelationIdParams) {
@@ -1344,19 +2254,19 @@ export async function createStorage(config: MongoStorageConfig = {}): Promise<{
 
     hooks: {
       async get(hookId: string, params?: GetHookParams) {
-        const hook = await hooksCollection.findOne({ hookId });
+        const hook = await hooksCollection.findOne({ hookId, ...holdingToken(new Date()) });
         if (!hook) throw new HookNotFoundError(hookId);
         return filterHook(cleanMongoDoc(hook) as Hook, params?.resolveData);
       },
 
       async getByToken(token: string, params?: GetHookParams) {
-        const hook = await hooksCollection.findOne({ token });
+        const hook = await hooksCollection.findOne({ token, ...holdingToken(new Date()) });
         if (!hook) throw new HookNotFoundError(token);
         return filterHook(cleanMongoDoc(hook) as Hook, params?.resolveData);
       },
 
       async list(params: ListHooksParams) {
-        const filter: Document = {};
+        const filter: Document = holdingToken(new Date());
         if (params.runId) filter.runId = params.runId;
         const sortOrder = params.pagination?.sortOrder ?? 'asc';
         const cursor = params.pagination?.cursor;

@@ -47,14 +47,25 @@ export interface StarterWorldConfig extends QueueConfig, StreamerConfig {
 export function createWorld(config: StarterWorldConfig = {}): World {
   debug('Creating world with config:', config);
 
-  const storage = createStorage();
+  const { streams, purgeRunStreams } = createStreamer(config);
+  const storage = createStorage({ purgeRunStreams });
   const { queue, start: startQueue, close: closeQueue } = createQueue(config);
-  const streamer = createStreamer(config);
+  const capabilities = {
+    inBandFence: true,
+    maxConcurrency: true,
+    rateLimits: true,
+    hookRetention: { active: true },
+    hookForceClaim: true,
+  } as const;
 
   debug('Initialization complete');
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, {
+      inBandFence: capabilities.inBandFence,
+      rateLimits: capabilities.rateLimits,
+    }),
+    capabilities,
 
     // Spread all storage methods
     ...storage,
@@ -62,8 +73,7 @@ export function createWorld(config: StarterWorldConfig = {}): World {
     // Spread all queue methods
     ...queue,
 
-    // Spread all streamer methods
-    ...streamer,
+    streams,
 
     /**
      * Starts the queue processor.
@@ -81,7 +91,7 @@ export function createWorld(config: StarterWorldConfig = {}): World {
     },
 
     async close(): Promise<void> {
-      closeQueue();
+      await closeQueue();
     },
   };
 }

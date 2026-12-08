@@ -7,7 +7,8 @@
   "scripts": {
     "build": "turbo run build --filter='!@workflow-worlds/workbench'",
     "test": "turbo run test --filter='!@workflow-worlds/workbench'",
-    "typecheck": "turbo run typecheck --filter='!@workflow-worlds/workbench'",
+    "typecheck": "node scripts/check-spec9-copies.mjs && turbo run typecheck --filter='!@workflow-worlds/workbench'",
+    "check:spec9": "node scripts/check-spec9-copies.mjs",
     "clean": "pnpm -r clean && rm -rf .turbo",
     "bench": "pnpm --filter @workflow-worlds/workbench bench",
     "bench:starter": "WORKFLOW_TARGET_WORLD=@workflow-worlds/starter pnpm bench",

@@ -19,6 +19,7 @@
 
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -32,8 +33,9 @@ import {
   applyAttributeChanges,
   entityResolveData,
   FIRST_EVENT_SLOT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
-  isLegacySpecVersion,
+  isRateEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
@@ -46,6 +48,7 @@ import {
   type AnyEventRequest,
   type CreateEventParams,
   type Event,
+  type EventLogSnapshot,
   type EventResult,
   type EventsResolveData,
   type GetHookParams,
@@ -64,6 +67,23 @@ import {
   type WorkflowRun,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import {
+  eventTime,
+  fenceFor,
+  isFencedRunModel,
+  isStepOrWaitEvent,
+  parseFence,
+  refuseStaleFirst,
+  resilientStartRefusal,
+  runModel,
+  spec9AppendRefusal,
+  stepStartAttempt,
+  supersededError,
+  type Fence,
+} from './spec9.js';
+import { decideRateWrite, planRateWrite } from './spec10.js';
+import { purgedEventData, purgedHook, purgedRun, purgedStep, purgesOnFinish } from './retention.js';
+import { decideHookCreate, forceClaimedBy, type TokenHolder } from './hook-claim.js';
 
 // Monotonic ULID factory ensures IDs are always increasing
 const generateUlid = monotonicFactory();
@@ -83,9 +103,23 @@ interface Store {
   steps: Map<string, Step>;
   /** Each run's log, in position order: index i holds position i + 1. */
   events: Map<string, Event[]>;
-  hooks: Map<string, Hook>;
+  /** In-band event count per spec >= 9 run. Absent for earlier runs. */
+  seqInBand: Map<string, number>;
+  hooks: Map<string, StoredHook>;
   hookIdsByToken: Map<string, string>;
   waits: Map<string, Wait>;
+  /** Each rate limit key's `tat` in microseconds: its next free slot. */
+  rateTat: Map<string, number>;
+}
+
+/**
+ * `releaseAt` is set when the run ends and the hook is retained. It is unset
+ * exactly while the run is alive, so reads need no run lookup.
+ */
+type StoredHook = Hook & { releaseAt?: Date };
+
+function holdsToken(hook: StoredHook, now: Date): boolean {
+  return hook.releaseAt === undefined || hook.releaseAt > now;
 }
 
 function entityKey(runId: string, id: string): string {
@@ -109,16 +143,11 @@ function filterStep(step: Step, resolveData: ResolveData = 'all'): Step {
 }
 
 function filterEvent(event: Event, resolveData: EventsResolveData = 'all'): Event {
-  const cloned = deepClone(event);
-  if (resolveData === 'none') {
-    const { eventData: _eventData, ...rest } = cloned as Event & { eventData?: unknown };
-    return rest as Event;
-  }
-  return stripEventDataRefs(cloned, resolveData);
+  return stripEventDataRefs(deepClone(event), resolveData);
 }
 
-function filterHook(hook: Hook, resolveData: ResolveData = 'all'): Hook {
-  const cloned = deepClone(hook);
+function filterHook(hook: StoredHook, resolveData: ResolveData = 'all'): Hook {
+  const { releaseAt: _releaseAt, ...cloned } = deepClone(hook);
   if (resolveData === 'none') {
     delete (cloned as Record<string, unknown>).metadata;
   }
@@ -153,15 +182,28 @@ function page<T>(
  *
  * TODO: Replace the in-memory Maps with your database client.
  */
-export function createStorage(): Storage {
+export interface StorageOptions {
+  /** Deletes a purged run's stream chunks, which live in the streamer. */
+  purgeRunStreams?: (runId: string) => Promise<void>;
+}
+
+export function createStorage(options: StorageOptions = {}): Storage {
   const store: Store = {
     runs: new Map(),
     steps: new Map(),
     events: new Map(),
+    seqInBand: new Map(),
     hooks: new Map(),
     hookIdsByToken: new Map(),
     waits: new Map(),
+    rateTat: new Map(),
   };
+
+  function readSnapshot(runId: string): EventLogSnapshot | undefined {
+    const seqInBand = store.seqInBand.get(runId);
+    if (seqInBand === undefined) return undefined;
+    return { seq: (store.events.get(runId) ?? []).length, seqInBand };
+  }
 
   /** Appends an event at the run's next position. */
   function append(runId: string, body: Record<string, unknown>): Event {
@@ -201,9 +243,12 @@ export function createStorage(): Storage {
     };
   }
 
-  function dropRunHooksAndWaits(runId: string): void {
+  function dropRunHooksAndWaits(runId: string, now: Date): void {
     for (const [hookId, hook] of store.hooks.entries()) {
-      if (hook.runId === runId) {
+      if (hook.runId !== runId) continue;
+      if (hook.tokenRetentionUntil && hook.tokenRetentionUntil > now) {
+        hook.releaseAt = hook.tokenRetentionUntil;
+      } else {
         store.hooks.delete(hookId);
         store.hookIdsByToken.delete(hook.token);
       }
@@ -211,6 +256,31 @@ export function createStorage(): Storage {
     for (const [key, wait] of store.waits.entries()) {
       if (wait.runId === runId) store.waits.delete(key);
     }
+  }
+
+  /**
+   * Deletes a finished run's user data when it asked for zero retention (see
+   * retention.ts). Idempotent, so it also runs after a step write lands on
+   * an ended run, which purges what that write stored. Synchronous, so no
+   * other write runs between a write and its purge; `createEvent` drops the
+   * run's stream chunks once the write's count is settled.
+   */
+  function purgeRunIfRequested(runId: string): WorkflowRun | undefined {
+    const current = store.runs.get(runId);
+    if (!current || !purgesOnFinish(current)) return undefined;
+    const { run, stub } = purgedRun(current, new Date());
+    store.runs.set(runId, run);
+    for (const [key, step] of store.steps) {
+      if (step.runId === runId) store.steps.set(key, purgedStep(step, stub));
+    }
+    for (const event of store.events.get(runId) ?? []) {
+      const withData = event as Event & { eventData?: Record<string, unknown> };
+      withData.eventData = purgedEventData(event.eventType, withData.eventData, stub);
+    }
+    for (const [hookId, hook] of store.hooks) {
+      if (hook.runId === runId) store.hooks.set(hookId, purgedHook(hook, stub) as StoredHook);
+    }
+    return run;
   }
 
   /**
@@ -226,7 +296,7 @@ export function createStorage(): Storage {
     if (data.eventType === 'run_cancelled') {
       const cancelled = { ...run, status: 'cancelled', completedAt: now, updatedAt: now } as WorkflowRun;
       store.runs.set(run.runId, cancelled);
-      dropRunHooksAndWaits(run.runId);
+      dropRunHooksAndWaits(run.runId, now);
       return { run: filterRun(cancelled, entityResolveData(resolveData)) };
     }
     if (data.eventType === 'wait_completed' || data.eventType === 'hook_received') {
@@ -240,6 +310,42 @@ export function createStorage(): Storage {
       return { event: filterEvent(event, resolveData) };
     }
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
+  }
+
+  function readTokenHolder(token: string, now: Date): TokenHolder | null {
+    const hook = store.hooks.get(store.hookIdsByToken.get(token) ?? '');
+    if (!hook) return null;
+    if (!holdsToken(hook, now)) {
+      store.hooks.delete(hook.hookId);
+      store.hookIdsByToken.delete(token);
+      return null;
+    }
+    const run = store.runs.get(hook.runId);
+    return {
+      runId: hook.runId,
+      hookId: hook.hookId,
+      run: {
+        live: run !== undefined && !isTerminalWorkflowRunStatus(run.status),
+        status: run?.status,
+        specVersion: run?.specVersion,
+        workflowName: run?.workflowName,
+        deploymentId: run?.deploymentId,
+      },
+    };
+  }
+
+  function refuseReceive(runId: string, hookId: string, token: string | undefined): never {
+    const by = forceClaimedBy(
+      (store.events.get(runId) ?? []).filter((event) => event.correlationId === hookId)
+    );
+    if (!by) throw new HookNotFoundError(hookId);
+    const claimedToken = token ?? by.token ?? '';
+    const holder = readTokenHolder(claimedToken, new Date());
+    throw new HookForceClaimedError(
+      claimedToken,
+      holder?.runId ?? by.runId,
+      holder?.hookId ?? by.hookId
+    );
   }
 
   function createRun(
@@ -277,6 +383,9 @@ export function createStorage(): Storage {
       updatedAt: now,
     } as WorkflowRun;
     store.runs.set(runId, run);
+    if (isFencedRunModel(runModel(specVersion))) {
+      store.seqInBand.set(runId, IN_BAND_SEQ_AT_RUN_CREATION);
+    }
     const event = append(runId, {
       eventType: 'run_created',
       correlationId,
@@ -287,11 +396,205 @@ export function createStorage(): Storage {
     return { run, event };
   }
 
+  function appendStepOrWait9(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): EventResult {
+    const refusal = spec9AppendRefusal(currentRun, data, fence);
+    if (refusal) throw refusal;
+
+    const runId = currentRun.runId;
+    const correlationId = data.correlationId!;
+
+    switch (data.eventType) {
+      case 'step_created': {
+        const key = entityKey(runId, correlationId);
+        if (!store.steps.has(key)) {
+          store.steps.set(key, {
+            runId,
+            stepId: correlationId,
+            stepName: data.eventData.stepName,
+            status: 'pending',
+            input: deepClone(data.eventData.input),
+            attempt: 0,
+            createdAt: at,
+            updatedAt: at,
+            specVersion,
+          });
+        }
+        break;
+      }
+
+      case 'step_started': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        const ed = (data.eventData ?? {}) as Record<string, unknown>;
+        const attempt = stepStartAttempt(data) ?? (existing ? existing.attempt + 1 : 1);
+        if (!existing) {
+          store.steps.set(key, {
+            runId,
+            stepId: correlationId,
+            stepName: typeof ed.stepName === 'string' ? ed.stepName : '',
+            status: 'running',
+            input: ed.input !== undefined ? deepClone(ed.input) : undefined,
+            attempt,
+            startedAt: at,
+            createdAt: at,
+            updatedAt: at,
+            specVersion,
+          });
+        } else if (!isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            stepName: existing.stepName || (typeof ed.stepName === 'string' ? ed.stepName : ''),
+            input:
+              existing.input !== undefined
+                ? existing.input
+                : ed.input !== undefined
+                  ? deepClone(ed.input)
+                  : undefined,
+            status: 'running',
+            attempt,
+            startedAt: existing.startedAt ?? at,
+            retryAfter: undefined,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'step_retrying': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        if (existing && !isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            status: 'pending',
+            error: deepClone(data.eventData.error),
+            retryAfter: data.eventData.retryAfter,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'step_completed': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        if (existing && !isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            status: 'completed',
+            output: deepClone(data.eventData.result),
+            completedAt: at,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'step_failed': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.steps.get(key);
+        if (existing && !isTerminalStepStatus(existing.status)) {
+          store.steps.set(key, {
+            ...existing,
+            status: 'failed',
+            error: deepClone(data.eventData.error),
+            completedAt: at,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+
+      case 'wait_created': {
+        const key = entityKey(runId, correlationId);
+        if (!store.waits.has(key)) {
+          store.waits.set(key, {
+            waitId: correlationId,
+            runId,
+            status: 'waiting',
+            resumeAt: data.eventData.resumeAt,
+            createdAt: at,
+            updatedAt: at,
+            specVersion,
+          });
+        }
+        break;
+      }
+
+      case 'wait_completed': {
+        const key = entityKey(runId, correlationId);
+        const existing = store.waits.get(key);
+        if (existing) {
+          store.waits.set(key, {
+            ...existing,
+            status: 'completed',
+            completedAt: at,
+            updatedAt: at,
+          });
+        }
+        break;
+      }
+    }
+
+    const event = append(runId, {
+      eventType: data.eventType,
+      correlationId,
+      eventData: 'eventData' in data ? deepClone(data.eventData) : undefined,
+      specVersion,
+      createdAt: at,
+    });
+    // An outcome may settle after its run ended.
+    purgeRunIfRequested(runId);
+    return {
+      event: filterEvent(event, resolveData),
+      ...(skipped(runId, event, eventCount, resolveData) ?? {}),
+    } as EventResult;
+  }
+
+  /** A spec 10 rate write: the reservation and its event commit together. */
+  function appendRate(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    fence: Fence,
+    at: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    eventCount: number | undefined
+  ): EventResult {
+    const runId = currentRun.runId;
+    const callEvents = (store.events.get(runId) ?? []).filter(
+      (event) => event.correlationId === data.correlationId
+    );
+    const plan = planRateWrite(currentRun, data, fence, callEvents, Date.now());
+    const tatUs = plan.kind === 'reserve' ? store.rateTat.get(plan.call.key) : undefined;
+    const { event: rate, reserved } = decideRateWrite(plan, tatUs, Date.now(), at);
+    if (reserved) store.rateTat.set(reserved.key, reserved.tatUs);
+    const event = append(runId, {
+      ...rate,
+      correlationId: data.correlationId,
+      specVersion,
+      createdAt: at,
+    });
+    return {
+      event: filterEvent(event, resolveData),
+      ...(skipped(runId, event, eventCount, resolveData) ?? {}),
+    } as EventResult;
+  }
+
   async function createEvent(
     runId: string | null,
     data: AnyEventRequest,
     params?: CreateEventParams
   ): Promise<EventResult> {
+    const fence = parseFence(data, params);
     const resolveData: EventsResolveData = params?.resolveData ?? 'all';
     const entityRD = entityResolveData(resolveData);
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
@@ -309,7 +612,7 @@ export function createStorage(): Storage {
         ...eventData
       } = data.eventData;
       const { run, event } = createRun(effectiveRunId, eventData, specVersion, data.correlationId, now);
-      return { event: filterEvent(event, resolveData), run: filterRun(run, entityRD) };
+      return { event: filterEvent(event, resolveData), run: filterRun(run, entityRD), allocated: 1 };
     }
 
     if (!runId) {
@@ -324,38 +627,89 @@ export function createStorage(): Storage {
       throw new WorkflowWorldError(`${data.eventType} requires a correlationId`, { status: 400 });
     }
 
-    // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here.
-    if (data.eventType === 'run_started' && !store.runs.has(runId) && data.eventData) {
-      const startData = data.eventData;
-      if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
-        createRun(
-          runId,
-          {
-            deploymentId: startData.deploymentId,
-            workflowName: startData.workflowName,
-            input: startData.input,
-            executionContext: startData.executionContext,
-            attributes: startData.attributes,
-            allowReservedAttributes: startData.allowReservedAttributes,
-            encryptionPublicKey: startData.encryptionPublicKey,
-          },
-          specVersion,
-          undefined,
-          now
-        );
+    return refuseStaleFirst(
+      runId,
+      fence,
+      async () => readSnapshot(runId),
+      async () => {
+        // Resilient start: a run_started for a run whose run_created never landed
+        // carries what it takes to create the run here.
+        if (data.eventType === 'run_started' && !store.runs.has(runId) && data.eventData) {
+          const startData = data.eventData;
+          if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
+            const refusal = resilientStartRefusal(runId, specVersion, fence);
+            if (refusal) throw refusal;
+            createRun(
+              runId,
+              {
+                deploymentId: startData.deploymentId,
+                workflowName: startData.workflowName,
+                input: startData.input,
+                executionContext: startData.executionContext,
+                attributes: startData.attributes,
+                allowReservedAttributes: startData.allowReservedAttributes,
+                encryptionPublicKey: startData.encryptionPublicKey,
+              },
+              specVersion,
+              undefined,
+              now
+            );
+          }
+        }
+
+        const currentRun = store.runs.get(runId);
+        if (!currentRun) throw new WorkflowRunNotFoundError(runId);
+        if (requiresNewerWorld(currentRun.specVersion)) {
+          throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
+        }
+
+        const model = runModel(currentRun.specVersion);
+        if (model === 'legacy') {
+          return handleLegacyEvent(currentRun, data, resolveData);
+        }
+
+        const fence9 = fenceFor(model, fence);
+        const at = eventTime(fence9, params, now);
+        let baseInBand = 0;
+        if (fence9.kind === 'in-band') {
+          baseInBand = store.seqInBand.get(runId) ?? IN_BAND_SEQ_AT_RUN_CREATION;
+          if (baseInBand !== fence9.expectedSeqInBand) {
+            throw supersededError(runId, fence9.expectedSeqInBand, {
+              seq: (store.events.get(runId) ?? []).length,
+              seqInBand: baseInBand,
+            });
+          }
+        }
+
+        const logBefore = (store.events.get(runId) ?? []).length;
+        const result =
+          model === 'single-orchestrator' && isStepOrWaitEvent(data.eventType)
+            ? appendStepOrWait9(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount)
+            : isRateEventType(data.eventType)
+              ? appendRate(currentRun, data, fence9, at, specVersion, resolveData, params?.eventCount)
+              : applyPerEntityEvent(currentRun, data, at, specVersion, resolveData, entityRD, params);
+        const allocated = (store.events.get(runId) ?? []).length - logBefore;
+        if (fence9.kind === 'in-band' && allocated > 0) {
+          store.seqInBand.set(runId, baseInBand + allocated);
+        }
+        if (purgesOnFinish(store.runs.get(runId)!)) {
+          await options.purgeRunStreams?.(runId);
+        }
+        return { ...result, allocated };
       }
-    }
+    );
+  }
 
-    const currentRun = store.runs.get(runId);
-    if (!currentRun) throw new WorkflowRunNotFoundError(runId);
-    if (requiresNewerWorld(currentRun.specVersion)) {
-      throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
-    }
-    if (isLegacySpecVersion(currentRun.specVersion)) {
-      return handleLegacyEvent(currentRun, data, resolveData);
-    }
-
+  function applyPerEntityEvent(
+    currentRun: WorkflowRun,
+    data: AnyEventRequest,
+    now: Date,
+    specVersion: number,
+    resolveData: EventsResolveData,
+    entityRD: ResolveData,
+    params?: CreateEventParams
+  ): EventResult {
+    const runId = currentRun.runId;
     const runIsTerminal = isTerminalWorkflowRunStatus(currentRun.status);
     const lazyStepStart = data.eventType === 'step_started' && isChildEntityCreationEvent(data);
     const body: Record<string, unknown> = {
@@ -445,8 +799,10 @@ export function createStorage(): Storage {
         }
         store.runs.set(runId, run);
         // A run that ended releases its hook tokens and its waits.
-        dropRunHooksAndWaits(runId);
-        return finish(append(runId, body), { run: filterRun(run, entityRD) });
+        dropRunHooksAndWaits(runId, new Date());
+        const event = append(runId, body);
+        const purged = purgeRunIfRequested(runId);
+        return finish(event, { run: filterRun(purged ?? run, entityRD) });
       }
 
       case 'attr_set': {
@@ -610,7 +966,12 @@ export function createStorage(): Storage {
           });
         }
         store.steps.set(key, step);
-        return finish(append(runId, body), { step: filterStep(step, entityRD) });
+        const event = append(runId, body);
+        // A step still running when its run ended may settle afterwards.
+        if (runIsTerminal && purgeRunIfRequested(runId)) {
+          return finish(event, { step: filterStep(store.steps.get(key)!, entityRD) });
+        }
+        return finish(event, { step: filterStep(step, entityRD) });
       }
 
       // =======================================================================
@@ -619,20 +980,37 @@ export function createStorage(): Storage {
       case 'hook_created': {
         const hookId = data.correlationId;
         const { token } = data.eventData;
-        const ownerId = store.hookIdsByToken.get(token);
-        if (ownerId) {
-          const owner = store.hooks.get(ownerId);
-          if (ownerId === hookId && owner?.runId === runId) {
-            throw new EntityConflictError(`Hook "${hookId}" already created`);
-          }
+        // A replay whose hook another run has since taken over must not take
+        // the token back.
+        if (
+          (store.events.get(runId) ?? []).some(
+            (event) => event.eventType === 'hook_created' && event.correlationId === hookId
+          )
+        ) {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        const decision = decideHookCreate(
+          { runId, hookId, force: data.eventData.force === true },
+          readTokenHolder(token, new Date())
+        );
+        if (decision.kind === 'duplicate') {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        if (decision.kind === 'conflict') {
           const event = append(runId, {
             ...body,
             eventType: 'hook_conflict',
-            eventData: { token, conflictingRunId: owner?.runId },
+            eventData: {
+              token,
+              conflictingRunId: decision.conflictingRunId,
+              ...(decision.forceRefusedReason && {
+                forceRefusedReason: decision.forceRefusedReason,
+              }),
+            },
           });
           return finish(event);
         }
-        const hook: Hook = {
+        const hook: StoredHook = {
           runId,
           hookId,
           token,
@@ -644,7 +1022,23 @@ export function createStorage(): Storage {
           specVersion,
           isWebhook: data.eventData.isWebhook,
           isSystem: data.eventData.isSystem,
+          tokenRetentionUntil: data.eventData.tokenRetentionUntil,
         };
+        if (decision.kind === 'takeover') {
+          const { victim, claimedFrom } = decision;
+          store.hooks.delete(victim.hookId);
+          if (victim.live) {
+            append(victim.runId, {
+              eventType: 'hook_disposed',
+              correlationId: victim.hookId,
+              eventData: { token, forceClaimedBy: { runId, hookId } },
+              specVersion: store.runs.get(victim.runId)?.specVersion ?? specVersion,
+              createdAt: now,
+            });
+          }
+          hook.claimedFrom = claimedFrom;
+          body.eventData = { ...(body.eventData as object), forceClaimedFrom: claimedFrom };
+        }
         store.hooks.set(hookId, hook);
         store.hookIdsByToken.set(token, hookId);
         return finish(append(runId, body), { hook: filterHook(hook, entityRD) });
@@ -652,13 +1046,17 @@ export function createStorage(): Storage {
 
       case 'hook_received': {
         const hook = store.hooks.get(data.correlationId);
-        if (!hook || hook.runId !== runId) throw new HookNotFoundError(data.correlationId);
+        if (!hook || hook.runId !== runId || runIsTerminal) {
+          refuseReceive(runId, data.correlationId, data.eventData.token);
+        }
         return finish(append(runId, body));
       }
 
       case 'hook_disposed': {
         const hook = store.hooks.get(data.correlationId);
-        if (!hook || hook.runId !== runId) throw new HookNotFoundError(data.correlationId);
+        if (!hook || hook.runId !== runId || runIsTerminal) {
+          throw new HookNotFoundError(data.correlationId);
+        }
         store.hooks.delete(hook.hookId);
         store.hookIdsByToken.delete(hook.token);
         return finish(append(runId, body));
@@ -774,6 +1172,7 @@ export function createStorage(): Storage {
       },
 
       async list(params: ListEventsParams) {
+        const snapshot = readSnapshot(params.runId);
         const result = page(store.events.get(params.runId) ?? [], (e) => e.eventId, params.pagination, {
           limit: 10000,
           sortOrder: 'asc',
@@ -781,6 +1180,7 @@ export function createStorage(): Storage {
         return {
           ...result,
           data: result.data.map((event) => filterEvent(event, params.resolveData)),
+          ...(snapshot ? { snapshot } : {}),
         };
       },
 
@@ -802,20 +1202,21 @@ export function createStorage(): Storage {
     hooks: {
       async get(hookId: string, params?: GetHookParams) {
         const hook = store.hooks.get(hookId);
-        if (!hook) throw new HookNotFoundError(hookId);
+        if (!hook || !holdsToken(hook, new Date())) throw new HookNotFoundError(hookId);
         return filterHook(hook, params?.resolveData);
       },
 
       async getByToken(token: string, params?: GetHookParams) {
         const hookId = store.hookIdsByToken.get(token);
         const hook = hookId ? store.hooks.get(hookId) : undefined;
-        if (!hook) throw new HookNotFoundError(token);
+        if (!hook || !holdsToken(hook, new Date())) throw new HookNotFoundError(token);
         return filterHook(hook, params?.resolveData);
       },
 
       async list(params: ListHooksParams) {
+        const now = new Date();
         const matching = Array.from(store.hooks.values()).filter(
-          (hook) => !params.runId || hook.runId === params.runId
+          (hook) => (!params.runId || hook.runId === params.runId) && holdsToken(hook, now)
         );
         const result = page(matching, (hook) => hook.hookId, params.pagination, {
           limit: 100,

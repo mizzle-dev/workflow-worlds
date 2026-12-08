@@ -19,6 +19,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 let container: Awaited<ReturnType<typeof MongoDBContainer.prototype.start>> | null = null;
 let mongoClient: MongoClient | undefined;
 let startedLocalContainer = false;
+let setInBandFenceEnv = false;
 
 beforeAll(async () => {
   // Skip testcontainers if env var is already set (e.g., GitHub Actions services)
@@ -35,6 +36,10 @@ beforeAll(async () => {
   console.log('MongoDB container started:', connectionString);
 
   process.env.WORKFLOW_MONGODB_URI = connectionString;
+  if (process.env.WORKFLOW_MONGODB_IN_BAND_FENCE === undefined) {
+    process.env.WORKFLOW_MONGODB_IN_BAND_FENCE = 'true';
+    setInBandFenceEnv = true;
+  }
 }, 120_000);
 
 afterAll(async () => {
@@ -52,6 +57,10 @@ afterAll(async () => {
   if (startedLocalContainer) {
     delete process.env.WORKFLOW_MONGODB_URI;
     startedLocalContainer = false;
+  }
+  if (setInBandFenceEnv) {
+    delete process.env.WORKFLOW_MONGODB_IN_BAND_FENCE;
+    setInBandFenceEnv = false;
   }
 });
 
@@ -80,6 +89,25 @@ export async function setRunSpecVersion(runId: string, specVersion: number) {
   const client = getMongoClient();
   await client.connect();
   await client.db('test-extended').collection('runs').updateOne({ runId }, { $set: { specVersion } });
+}
+
+/** Storage and streams on one database, with the storage purging the run's streams. */
+export async function createWorld() {
+  const client = getMongoClient();
+  await client.connect();
+  const streamerMod = await import(join(__dirname, '..', 'dist', 'streamer.js'));
+  const storageMod = await import(join(__dirname, '..', 'dist', 'storage.js'));
+  const { streamer, purgeRunStreams } = await streamerMod.createStreamer({
+    client,
+    databaseName: 'test-extended',
+    useChangeStreams: false,
+  });
+  const { storage } = await storageMod.createStorage({
+    client,
+    databaseName: 'test-extended',
+    purgeRunStreams,
+  });
+  return { world: { ...storage, ...streamer } };
 }
 
 export async function createStreamer() {

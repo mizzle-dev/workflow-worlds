@@ -1,10 +1,9 @@
 /**
  * In-Memory Queue Implementation
  *
- * This file implements the Queue interface using setTimeout for async processing.
- * Replace with your actual queue system (BullMQ, Agenda, SQS, etc.).
- *
- * TODO markers indicate where to swap in your real backend.
+ * Implements the Queue interface using setTimeout for async processing, with
+ * spec 9 per-run orchestrator serialization, delivery counting, handoffs,
+ * backoff, and live-message deduplication.
  */
 
 import {
@@ -19,17 +18,23 @@ import {
 import { monotonicFactory } from 'ulid';
 import { z } from 'zod';
 import { createQueueAuth, type QueueAuthConfig } from './queue-auth.js';
+import {
+  attemptOf,
+  classifyMessage,
+  dedupeMode,
+  failureBackoffMs,
+  interpretHandlerResult,
+  normalizeHandlerTimeoutSeconds,
+  parseTimeoutSecondsBody,
+  type HandlerResult,
+  type MessageClass,
+} from './spec9.js';
 import { debug, parseQueueMessage, stringifyQueueMessage } from './utils.js';
 
 const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
 
 const generateUlid = monotonicFactory();
 
-/**
- * Configuration for the queue.
- *
- * TODO: Add your queue-specific configuration options.
- */
 export interface QueueConfig extends QueueAuthConfig {
   /**
    * Base URL for HTTP callbacks.
@@ -44,10 +49,6 @@ export interface QueueConfig extends QueueAuthConfig {
   concurrency?: number;
 }
 
-/**
- * Gets the base URL for HTTP callbacks.
- * Reads PORT from environment at call time to support dynamic port assignment.
- */
 function getBaseUrl(configBaseUrl?: string): string {
   if (configBaseUrl) {
     return configBaseUrl;
@@ -56,29 +57,23 @@ function getBaseUrl(configBaseUrl?: string): string {
   return `http://localhost:${port}`;
 }
 
-/**
- * Buffered message for processing after start() is called.
- */
 interface BufferedMessage {
   queueName: ValidQueueName;
   serialized: string;
   messageId: MessageId;
-  /** Earliest delivery time, for a message queued with `delaySeconds`. */
+  cls: MessageClass;
+  /** Earliest delivery time, for delaySeconds, redeliveries, or failure backoff. */
   notBefore: number;
+  deliveryCount: number;
+  handoffs: number;
+  failures: number;
+  liveKey?: string;
 }
 
-/**
- * Creates the Queue implementation.
- *
- * Returns both the queue interface and a start function.
- * Messages are buffered until start() is called, then processed.
- *
- * TODO: Replace the in-memory queue with your queue system.
- */
 export function createQueue(config: QueueConfig = {}): {
   queue: Queue;
   start: () => Promise<void>;
-  close: () => void;
+  close: () => Promise<void>;
 } {
   debug('Creating queue with config:', {
     baseUrl: config.baseUrl ?? 'default',
@@ -94,37 +89,32 @@ export function createQueue(config: QueueConfig = {}): {
     async (candidate) => (storedKey ??= candidate)
   );
 
-  // Track recently queued idempotency keys with their results.
-  // Uses a short TTL to deduplicate concurrent duplicate messages
-  // while allowing legitimate continuation messages that come later.
-  // TODO: For distributed systems, use database-level idempotency
-  const recentlyQueuedKeys = new Map<
-    string,
-    { messageId: MessageId; timestamp: number }
-  >();
-  // Tunable: Must be long enough to catch network retries (typically sub-second)
-  // but short enough to not interfere with rapid step completions.
-  // 5 seconds is a reasonable default. Each step gets a unique idempotency key,
-  // so workflow duration (hours, days) has no effect on this value.
+  // Spec <= 8 / unstamped keyed sends: 5 s TTL dedupe.
+  const recentlyQueuedKeys = new Map<string, { messageId: MessageId; timestamp: number }>();
   const IDEMPOTENCY_TTL_MS = 5000;
 
-  // Simple concurrency limiter
-  // NOTE: Default matches world-local for consistency.
-  // TODO: Replace with your queue's concurrency control
+  // Spec 9 keyed sends: dedupe while the first message lives.
+  const liveKeys = new Map<string, MessageId>();
+
+  // Global concurrency limiter (matches world-local default).
   const maxConcurrency = config.concurrency ?? 20;
   let currentConcurrency = 0;
   const waitQueue: Array<() => void> = [];
 
-  // Buffer for messages queued before start() is called
+  // Per-run gate for spec 9 orchestrator messages.
+  const runGate = new Map<string, MessageId>();
+  const runWaiting = new Map<string, Array<{ messageId: MessageId; wake: () => void }>>();
+
   const messageBuffer: BufferedMessage[] = [];
+  const timers = new Set<ReturnType<typeof setTimeout>>();
   let isStarted = false;
+  let isClosed = false;
 
   async function acquireConcurrency(): Promise<void> {
     if (currentConcurrency < maxConcurrency) {
       currentConcurrency++;
       return;
     }
-    // Wait for a slot to open
     return new Promise((resolve) => {
       waitQueue.push(resolve);
     });
@@ -139,129 +129,192 @@ export function createQueue(config: QueueConfig = {}): {
     }
   }
 
-  /**
-   * Processes a single message by making an HTTP request to the workflow server.
-   */
-  async function processMessage(msg: BufferedMessage): Promise<void> {
-    const wait = msg.notBefore - Date.now();
-    if (wait > 0) {
-      await new Promise((r) => setTimeout(r, wait));
+  async function acquireRunGate(runId: string, messageId: MessageId): Promise<void> {
+    if (!runGate.has(runId)) {
+      runGate.set(runId, messageId);
+      return;
     }
-    await acquireConcurrency();
+    return new Promise((resolve) => {
+      let waiters = runWaiting.get(runId);
+      if (!waiters) {
+        waiters = [];
+        runWaiting.set(runId, waiters);
+      }
+      waiters.push({ messageId, wake: resolve });
+    });
+  }
 
+  function releaseRunGate(runId: string): void {
+    const waiters = runWaiting.get(runId);
+    const next = waiters?.shift();
+    if (next) {
+      runGate.set(runId, next.messageId);
+      if (waiters && waiters.length === 0) {
+        runWaiting.delete(runId);
+      }
+      next.wake();
+    } else {
+      runGate.delete(runId);
+      runWaiting.delete(runId);
+    }
+  }
+
+  function clearLiveKey(msg: BufferedMessage): void {
+    if (msg.liveKey && liveKeys.get(msg.liveKey) === msg.messageId) {
+      liveKeys.delete(msg.liveKey);
+    }
+  }
+
+  function scheduleMessage(msg: BufferedMessage): void {
+    if (isClosed) return;
+    const wait = msg.notBefore - Date.now();
+    if (wait <= 0) {
+      void processMessage(msg);
+      return;
+    }
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (!isClosed) {
+        void processMessage(msg);
+      }
+    }, wait);
+    timers.add(timer);
+  }
+
+  async function deliverOnce(msg: BufferedMessage): Promise<HandlerResult> {
+    msg.deliveryCount += 1;
+    const attempt = attemptOf(msg);
     try {
-      let retriesLeft = 3;
+      const response = await fetch(`${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-vqs-queue-name': msg.queueName,
+          'x-vqs-message-id': msg.messageId,
+          'x-vqs-message-attempt': String(attempt),
+          'x-vqs-message-delivery-count': String(msg.deliveryCount),
+          ...(await auth.headers()),
+        },
+        body: msg.serialized,
+      });
+      await auth.onResponse(response);
 
-      for (let attempt = 1; retriesLeft > 0; attempt++) {
-        retriesLeft--;
+      if (response.ok) {
+        return { ok: true };
+      }
 
-        try {
-          const response = await fetch(
-            `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
-            {
-              method: 'POST',
-              headers: {
-                'content-type': 'application/json',
-                'x-vqs-queue-name': msg.queueName,
-                'x-vqs-message-id': msg.messageId,
-                'x-vqs-message-attempt': String(attempt),
-                ...(await auth.headers()),
-              },
-              body: msg.serialized,
-            }
-          );
-          await auth.onResponse(response);
-
-          if (response.ok) {
-            return; // Success
-          }
-
-          const text = await response.text();
-
-          // Check for retry request (503 with timeoutSeconds)
-          if (response.status === 503) {
-            try {
-              const { timeoutSeconds } = JSON.parse(text);
-              if (typeof timeoutSeconds === 'number' && timeoutSeconds >= 0) {
-                // Wait and retry
-                await new Promise((r) =>
-                  setTimeout(r, timeoutSeconds * 1000)
-                );
-                retriesLeft++; // Don't count this as a failed retry
-                continue;
-              }
-            } catch {
-              // Not a valid retry response
-            }
-          }
-
-          debug('Message processing failed:', {
-            queueName: msg.queueName,
-            status: response.status,
-            text,
-          });
-        } catch (err) {
-          // Network error, retry
-          debug('Network error:', err);
+      const text = await response.text();
+      if (response.status === 503) {
+        const timeoutSeconds = parseTimeoutSecondsBody(text);
+        if (timeoutSeconds !== undefined) {
+          return { ok: true, timeoutSeconds };
         }
       }
 
-      debug('Max retries reached for:', msg.queueName);
+      debug('Message processing failed:', {
+        queueName: msg.queueName,
+        status: response.status,
+        text,
+      });
+      return { ok: false };
+    } catch (err) {
+      debug('Network error:', err);
+      return { ok: false };
+    }
+  }
+
+  async function processMessage(msg: BufferedMessage): Promise<void> {
+    if (isClosed) return;
+    const gateRunId = msg.cls.kind === 'orchestrator9' ? msg.cls.runId : undefined;
+    if (gateRunId !== undefined) {
+      await acquireRunGate(gateRunId, msg.messageId);
+    }
+    await acquireConcurrency();
+
+    let nextDelayMs: number | undefined;
+    try {
+      while (!isClosed) {
+        const result = await deliverOnce(msg);
+        const outcome = interpretHandlerResult(msg.cls, result);
+
+        if (outcome.kind === 'ack') {
+          clearLiveKey(msg);
+          break;
+        }
+
+        if (outcome.kind === 'handoff') {
+          msg.handoffs += 1;
+          continue;
+        }
+
+        if (outcome.kind === 'redeliver') {
+          nextDelayMs = outcome.delayMs;
+          break;
+        }
+
+        msg.failures += 1;
+        const backoff = failureBackoffMs(msg.cls, msg.failures);
+        if (backoff === 'give-up') {
+          debug('Max retries reached for:', msg.queueName);
+          clearLiveKey(msg);
+          break;
+        }
+        nextDelayMs = backoff;
+        break;
+      }
     } finally {
       releaseConcurrency();
+      if (gateRunId !== undefined) {
+        releaseRunGate(gateRunId);
+      }
+    }
+
+    if (nextDelayMs !== undefined && !isClosed) {
+      msg.notBefore = Date.now() + nextDelayMs;
+      scheduleMessage(msg);
     }
   }
 
   const queue: Queue = {
     queueAuthMode: 'loopback',
 
-    /**
-     * Returns a unique identifier for this deployment.
-     *
-     * TODO: Return your actual deployment ID (from env var, platform, etc.)
-     */
     async getDeploymentId(): Promise<string> {
-      // TODO: Replace with your deployment identification
       return process.env.DEPLOYMENT_ID ?? 'dpl_starter';
     },
 
-    /**
-     * Enqueues a message for processing.
-     *
-     * If start() has not been called, messages are buffered.
-     * Once start() is called, buffered messages are processed and
-     * future messages are processed immediately.
-     *
-     * TODO: Replace with your queue system:
-     * - BullMQ: queue.add(name, data)
-     * - Agenda: agenda.now(name, data)
-     * - SQS: sqs.sendMessage(params)
-     */
     async queue(
       queueName: ValidQueueName,
       message: QueuePayload,
       opts?: QueueOptions
     ): Promise<{ messageId: MessageId }> {
-      // Check idempotency with TTL - only dedupe truly concurrent messages.
-      // This allows workflow continuations (which reuse idempotency keys)
-      // while preventing duplicate invocations within the TTL window.
-      if (opts?.idempotencyKey) {
-        const existing = recentlyQueuedKeys.get(opts.idempotencyKey);
-        const now = Date.now();
-        if (existing && now - existing.timestamp < IDEMPOTENCY_TTL_MS) {
+      if (!WORKFLOW_QUEUE_NAME.test(queueName)) {
+        throw new Error(`Unknown queue prefix in: ${queueName}`);
+      }
+
+      const cls = classifyMessage(message);
+      const mode = dedupeMode(cls, opts?.idempotencyKey);
+
+      if (mode === 'while-live') {
+        const existing = liveKeys.get(opts!.idempotencyKey!);
+        if (existing) {
+          return { messageId: existing };
+        }
+      } else if (mode === 'ttl-5s') {
+        const existing = recentlyQueuedKeys.get(opts!.idempotencyKey!);
+        if (existing && Date.now() - existing.timestamp < IDEMPOTENCY_TTL_MS) {
           return { messageId: existing.messageId };
         }
       }
 
       const messageId = `msg_${generateUlid()}` as MessageId;
 
-      // Track for short-term deduplication
-      if (opts?.idempotencyKey) {
-        recentlyQueuedKeys.set(opts.idempotencyKey, {
+      if (mode === 'while-live') {
+        liveKeys.set(opts!.idempotencyKey!, messageId);
+      } else if (mode === 'ttl-5s') {
+        recentlyQueuedKeys.set(opts!.idempotencyKey!, {
           messageId,
           timestamp: Date.now(),
         });
-        // Clean up old entries periodically to prevent memory leaks
         if (recentlyQueuedKeys.size > 1000) {
           const cutoff = Date.now() - IDEMPOTENCY_TTL_MS;
           for (const [key, value] of recentlyQueuedKeys) {
@@ -272,61 +325,53 @@ export function createQueue(config: QueueConfig = {}): {
         }
       }
 
-      // Workflow runs and queued steps are both delivered to the flow route.
-      if (!WORKFLOW_QUEUE_NAME.test(queueName)) {
-        throw new Error(`Unknown queue prefix in: ${queueName}`);
-      }
-
       const bufferedMsg: BufferedMessage = {
         queueName,
         serialized: stringifyQueueMessage(message),
         messageId,
-        // A wait continuation is an ordinary message delivered after a delay.
+        cls,
         notBefore: Date.now() + (opts?.delaySeconds ?? 0) * 1000,
+        deliveryCount: 0,
+        handoffs: 0,
+        failures: 0,
+        liveKey: mode === 'while-live' ? opts!.idempotencyKey : undefined,
       };
 
       if (isStarted) {
-        // Process immediately (async, don't await)
-        processMessage(bufferedMsg);
+        scheduleMessage(bufferedMsg);
       } else {
-        // Buffer until start() is called
         messageBuffer.push(bufferedMsg);
       }
 
       return { messageId };
     },
 
-    /**
-     * Creates an HTTP request handler for processing queued messages.
-     *
-     * This handler is called by your HTTP server when receiving queue messages.
-     */
     createQueueHandler(
       prefix: QueuePrefix,
       handler: (
         message: unknown,
-        meta: { attempt: number; queueName: ValidQueueName; messageId: MessageId }
+        meta: {
+          attempt: number;
+          deliveryCount?: number;
+          queueName: ValidQueueName;
+          messageId: MessageId;
+        }
       ) => Promise<unknown>
     ): (req: Request) => Promise<Response> {
-      // Schema for validating required headers
       const HeaderParser = z.object({
         'x-vqs-queue-name': z.string(),
         'x-vqs-message-id': z.string(),
         'x-vqs-message-attempt': z.coerce.number(),
+        'x-vqs-message-delivery-count': z.coerce.number().int().positive().optional(),
       });
 
       return async (req: Request): Promise<Response> => {
-        // Validate headers
-        const headers = HeaderParser.safeParse(
-          Object.fromEntries(req.headers)
-        );
+        const headers = HeaderParser.safeParse(Object.fromEntries(req.headers));
 
         if (!headers.success || !req.body) {
           return Response.json(
             {
-              error: !req.body
-                ? 'Missing request body'
-                : 'Missing required headers',
+              error: !req.body ? 'Missing request body' : 'Missing required headers',
             },
             { status: 400 }
           );
@@ -335,28 +380,25 @@ export function createQueue(config: QueueConfig = {}): {
         const queueName = headers.data['x-vqs-queue-name'] as ValidQueueName;
         const messageId = headers.data['x-vqs-message-id'] as MessageId;
         const attempt = headers.data['x-vqs-message-attempt'];
+        const deliveryCount = headers.data['x-vqs-message-delivery-count'] ?? attempt;
 
-        // Verify this handler handles this queue type
         if (!queueName.startsWith(prefix)) {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
         }
 
-        // Deserialize the message
         const body = parseQueueMessage(await req.text());
 
         try {
-          // Call the actual handler
-          const result = (await handler(body, { attempt, queueName, messageId })) as
-            | { timeoutSeconds?: unknown }
-            | undefined;
+          const result = await handler(body, {
+            attempt,
+            deliveryCount,
+            queueName,
+            messageId,
+          });
 
-          // Check if handler requests a retry
-          // The handler asks for a redelivery after a delay (0 is "now").
-          if (typeof result?.timeoutSeconds === 'number' && result.timeoutSeconds >= 0) {
-            return Response.json(
-              { timeoutSeconds: result.timeoutSeconds },
-              { status: 503 }
-            );
+          const timeoutSeconds = normalizeHandlerTimeoutSeconds(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
 
           return Response.json({ ok: true });
@@ -368,25 +410,26 @@ export function createQueue(config: QueueConfig = {}): {
     },
   };
 
-  /**
-   * Starts the queue processor.
-   * Processes any buffered messages and allows future messages to process immediately.
-   */
   async function start(): Promise<void> {
     if (isStarted) {
-      return; // Already started
+      return;
     }
-
     debug('Starting queue processor, processing', messageBuffer.length, 'buffered messages');
     isStarted = true;
-
-    // Process all buffered messages (async, don't block)
     for (const msg of messageBuffer) {
-      processMessage(msg);
+      scheduleMessage(msg);
     }
-    // Clear the buffer
     messageBuffer.length = 0;
   }
 
-  return { queue, start, close: auth.close };
+  async function close(): Promise<void> {
+    auth.close();
+    isClosed = true;
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    timers.clear();
+  }
+
+  return { queue, start, close };
 }

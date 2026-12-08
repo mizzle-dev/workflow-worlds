@@ -5,4 +5,4 @@
 import { streamerTests } from '@workflow-worlds/testing';
 import { createStreamer } from './setup.js';
 
-streamerTests({ createStreamer });
+streamerTests({ createStreamer, createSecondStreamer: createStreamer });

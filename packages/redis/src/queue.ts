@@ -1,12 +1,10 @@
 /**
  * BullMQ Queue Implementation
  *
- * This file implements the Queue interface using BullMQ for job processing.
- * BullMQ provides:
- * - Built-in deduplication with TTL
- * - Automatic retries with exponential backoff
- * - Concurrency control
- * - Graceful shutdown
+ * Implements the Queue interface using BullMQ for job processing, with spec 9
+ * per-run orchestrator serialization, stored delivery and handoff counts,
+ * handoff and redelivery outcomes, long-span backoff, and live-message
+ * deduplication.
  */
 
 import {
@@ -16,7 +14,10 @@ import {
   Job,
   type ConnectionOptions,
   type JobsOptions,
+  type MinimalJob,
+  type RedisClient,
 } from 'bullmq';
+import type { Redis } from 'ioredis';
 import {
   WORKFLOW_FLOW_ROUTE,
   type MessageId,
@@ -26,9 +27,69 @@ import {
   type QueuePrefix,
   type ValidQueueName,
 } from '@workflow/world';
-import type { Redis } from 'ioredis';
 import type { QueueAuth, QueueAuthConfig } from './queue-auth.js';
+import {
+  attemptOf,
+  classifyMessage,
+  dedupeMode,
+  failureBackoffMs,
+  interpretHandlerResult,
+  normalizeHandlerTimeoutSeconds,
+  parseTimeoutSecondsBody,
+  type HandlerResult,
+  type MessageClass,
+} from './spec9.js';
 import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from './utils.js';
+
+const COUNT_TTL_SECONDS = 604800; // 7 days
+const GATE_LEASE_MS = 30_000;
+const GATE_RENEW_INTERVAL_MS = 10_000;
+const GATE_RETRY_BASE_MS = 250;
+const GATE_RETRY_JITTER_MS = 50;
+const SPEC9_MAX_ATTEMPTS = 48;
+const WORKER_MAX_STALLED_COUNT = 10;
+
+/** Release the per-run gate only when this delivery still holds it. */
+export const RELEASE_GATE_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`;
+
+/** Renew the per-run gate lease only when this delivery still holds it. */
+export const RENEW_GATE_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return 0
+`;
+
+/**
+ * Drop delivery/handoff counts only when this delivery still owns the message.
+ * A stale delivery that lost the message must not wipe a newer delivery's
+ * counters (otherwise the next attempt reports 1 instead of continuing).
+ */
+export const CLEAR_COUNTS_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+end
+return 0
+`;
+
+/**
+ * Record a handoff only when this delivery still owns the message. Doing the
+ * INCR before BullMQ accepts `moveToDelayed` let a stale delivery bump
+ * handoffs after a newer delivery had already taken ownership.
+ */
+export const INCR_HANDOFF_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  local n = redis.call('INCR', KEYS[2])
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+  return n
+end
+return 0
+`;
 
 /**
  * A job carries its message pre-encoded: BullMQ stores job data as plain
@@ -37,15 +98,22 @@ import { debug, parseQueueMessage, stringifyQueueMessage, generateUlid } from '.
  */
 interface JobData {
   payload: string;
+  cls?: MessageClass;
 }
-
 
 /**
  * Configuration for the queue.
  */
 export interface QueueConfig extends QueueAuthConfig {
   /**
+   * Key prefix for Redis keys.
+   * Default: 'workflow'
+   */
+  keyPrefix?: string;
+
+  /**
    * Base URL for HTTP callbacks.
+   * Env: WORKFLOW_SERVICE_URL
    * Default: http://localhost:${PORT}
    */
   baseUrl?: string;
@@ -57,14 +125,14 @@ export interface QueueConfig extends QueueAuthConfig {
   concurrency?: number;
 
   /**
-   * Maximum retry attempts for failed jobs.
+   * Maximum retry attempts for failed legacy (spec <= 8) jobs.
    * Default: 3
    */
   maxRetries?: number;
 
   /**
-   * TTL for idempotency deduplication in milliseconds.
-   * Default: 60000 (1 minute)
+   * TTL for legacy (spec <= 8) idempotency deduplication in milliseconds.
+   * Default: 5000 (5 seconds)
    */
   idempotencyTtlMs?: number;
 
@@ -75,9 +143,6 @@ export interface QueueConfig extends QueueAuthConfig {
   httpTimeoutMs?: number;
 }
 
-/**
- * Gets the base URL for HTTP callbacks.
- */
 /**
  * The queue auth key every process on this Redis shares: the first process
  * to get here stores its candidate, and every one reads that back.
@@ -92,9 +157,15 @@ export async function storeQueueAuthKey(
   return (await redis.get(key)) as string;
 }
 
+/**
+ * Gets the base URL for HTTP callbacks.
+ */
 function getBaseUrl(configBaseUrl?: string): string {
   if (configBaseUrl) {
     return configBaseUrl;
+  }
+  if (process.env.WORKFLOW_SERVICE_URL) {
+    return process.env.WORKFLOW_SERVICE_URL;
   }
   const port = process.env.PORT ?? '3000';
   return `http://localhost:${port}`;
@@ -105,18 +176,27 @@ function getBaseUrl(configBaseUrl?: string): string {
  */
 export async function createQueue(options: {
   redisUrl: string;
+  redis?: Redis;
   config?: QueueConfig;
-  auth: QueueAuth;
+  auth?: QueueAuth;
 }): Promise<{
   queue: WorkflowQueue;
   start: () => Promise<void>;
   close: () => Promise<void>;
 }> {
   const { redisUrl, config = {}, auth } = options;
+  const prefix = config.keyPrefix ?? 'workflow';
+  const bullPrefix = config.keyPrefix;
   const concurrency = config.concurrency ?? 20;
   const maxRetries = config.maxRetries ?? 3;
-  const idempotencyTtlMs = config.idempotencyTtlMs ?? 60000;
+  const idempotencyTtlMs = config.idempotencyTtlMs ?? 5000;
   const httpTimeoutMs = config.httpTimeoutMs ?? 300000; // 5 minutes default
+
+  const deliveryCountKey = (jobId: string) => `${prefix}:q:dc:${jobId}`;
+  const handoffCountKey = (jobId: string) => `${prefix}:q:ho:${jobId}`;
+  /** Current delivery owner for a message; used so a stale ack cannot wipe counts. */
+  const ownerKey = (jobId: string) => `${prefix}:q:own:${jobId}`;
+  const gateKey = (runId: string) => `${prefix}:q:gate:${runId}`;
 
   // BullMQ connection - requires maxRetriesPerRequest: null
   const connection: ConnectionOptions = {
@@ -124,9 +204,10 @@ export async function createQueue(options: {
     maxRetriesPerRequest: null,
   };
 
-  // Create BullMQ queues for workflow and step execution
-  const workflowQueue = new Queue('__wkf_workflow', {
+  // Create BullMQ queue for workflow and step execution
+  const workflowQueue = new Queue<JobData>('__wkf_workflow', {
     connection,
+    ...(bullPrefix ? { prefix: bullPrefix } : {}),
     defaultJobOptions: {
       attempts: maxRetries,
       backoff: { type: 'exponential', delay: 1000 },
@@ -135,64 +216,164 @@ export async function createQueue(options: {
     },
   });
 
+  const getRedisClient = async (): Promise<RedisClient> =>
+    options.redis ?? (await workflowQueue.client);
+
   // Track workers for shutdown
-  let workflowWorker: Worker | null = null;
+  let workflowWorker: Worker<JobData> | null = null;
   let isStarted = false;
 
   /**
-   * Creates a worker processor function for a given queue type.
+   * Creates a worker processor function for the workflow queue.
    */
   function createProcessor() {
     return async (job: Job<JobData>, token?: string) => {
-      const baseUrl = getBaseUrl(config.baseUrl);
-      const url = `${baseUrl}${WORKFLOW_FLOW_ROUTE}`;
+      const client = await getRedisClient();
+      const jobId = job.id ?? `msg_${generateUlid()}`;
+      // One token per processor invocation. The job ID is stable across
+      // redeliveries, so using it as the gate/owner value let a stale
+      // delivery release the gate or wipe counts that a newer delivery held.
+      const deliveryToken = generateUlid();
+      const cls = job.data.cls ?? classifyMessage(parseQueueMessage(job.data.payload));
+      const gateRunId = cls.kind === 'orchestrator9' ? cls.runId : undefined;
+
+      let renewTimer: ReturnType<typeof setInterval> | undefined;
+      let gateHeld = false;
+
+      const releaseGate = async () => {
+        if (renewTimer !== undefined) {
+          clearInterval(renewTimer);
+          renewTimer = undefined;
+        }
+        if (gateHeld && gateRunId !== undefined) {
+          gateHeld = false;
+          await client
+            .eval(RELEASE_GATE_SCRIPT, 1, gateKey(gateRunId), deliveryToken)
+            .catch((err) => {
+              debug(`Gate release failed for run ${gateRunId}:`, err);
+            });
+        }
+      };
+
+      // Per-run gate for spec 9 orchestrator messages, acquired before counting delivery.
+      if (gateRunId !== undefined) {
+        const gKey = gateKey(gateRunId);
+        const acquired = await client.set(gKey, deliveryToken, 'PX', GATE_LEASE_MS, 'NX');
+        if (acquired !== 'OK') {
+          const delayMs = GATE_RETRY_BASE_MS + Math.floor(Math.random() * GATE_RETRY_JITTER_MS);
+          await job.moveToDelayed(Date.now() + delayMs, token);
+          throw new DelayedError();
+        }
+        gateHeld = true;
+        renewTimer = setInterval(() => {
+          void client
+            .eval(RENEW_GATE_SCRIPT, 1, gKey, deliveryToken, String(GATE_LEASE_MS))
+            .catch((err) => {
+              debug(`Gate renewal failed for run ${gateRunId}:`, err);
+            });
+        }, GATE_RENEW_INTERVAL_MS);
+        renewTimer.unref?.();
+      }
+
+      const dcKey = deliveryCountKey(jobId);
+      const hoKey = handoffCountKey(jobId);
+      const ownKey = ownerKey(jobId);
 
       try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            'x-vqs-queue-name': job.name,
-            'x-vqs-message-id': job.id ?? generateUlid(),
-            'x-vqs-message-attempt': String(job.attemptsMade + 1),
-            ...(await auth.headers()),
-          },
-          body: job.data.payload,
-          signal: AbortSignal.timeout(httpTimeoutMs),
-        });
-        await auth.onResponse(response);
+        // Claim ownership before counting so a later delivery can supersede us.
+        await client.set(ownKey, deliveryToken);
+        await client.expire(ownKey, COUNT_TTL_SECONDS);
+        const deliveryCount = await client.incr(dcKey);
+        await client.expire(dcKey, COUNT_TTL_SECONDS);
+        const rawHandoffs = await client.get(hoKey);
+        const handoffs = rawHandoffs ? Number(rawHandoffs) : 0;
+        const attempt = attemptOf({ deliveryCount, handoffs });
 
-        if (response.ok) {
-          return; // Success
-        }
+        const baseUrl = getBaseUrl(config.baseUrl);
+        const url = `${baseUrl}${WORKFLOW_FLOW_ROUTE}`;
+        let handlerResult: HandlerResult;
+        let failureDetail = '';
 
-        const text = await response.text();
+        try {
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-vqs-queue-name': job.name,
+              'x-vqs-message-id': jobId,
+              'x-vqs-message-attempt': String(attempt),
+              'x-vqs-message-delivery-count': String(deliveryCount),
+              ...(await auth?.headers()),
+            },
+            body: job.data.payload,
+            signal: AbortSignal.timeout(httpTimeoutMs),
+          });
+          await auth?.onResponse(response);
 
-        // Check for retry request (503 with timeoutSeconds)
-        if (response.status === 503) {
-          try {
-            const parsed = JSON.parse(text);
-            if (typeof parsed.timeoutSeconds === 'number' && parsed.timeoutSeconds >= 0) {
-              // Move job to delayed state without counting as failed attempt.
-              // BullMQ requires DelayedError after moveToDelayed, so the worker
-              // leaves the job delayed instead of completing it.
-              const delayMs = parsed.timeoutSeconds * 1000;
-              await job.moveToDelayed(Date.now() + delayMs, token);
-              throw new DelayedError();
+          if (response.ok) {
+            handlerResult = { ok: true };
+          } else {
+            const text = await response.text();
+            if (response.status === 503) {
+              const timeoutSeconds = parseTimeoutSecondsBody(text);
+              if (timeoutSeconds !== undefined) {
+                handlerResult = { ok: true, timeoutSeconds };
+              } else {
+                handlerResult = { ok: false };
+                failureDetail = `HTTP ${response.status}: ${text}`;
+              }
+            } else {
+              handlerResult = { ok: false };
+              failureDetail = `HTTP ${response.status}: ${text}`;
             }
-          } catch (err) {
-            if (err instanceof DelayedError) throw err;
-            // Not a valid retry response, fall through to error
           }
+        } catch (err) {
+          debug(`Job ${jobId} network error:`, err);
+          handlerResult = { ok: false };
+          failureDetail = err instanceof Error ? err.message : String(err);
         }
 
-        // Non-retriable error
-        throw new Error(`HTTP ${response.status}: ${text}`);
+        const outcome = interpretHandlerResult(cls, handlerResult);
+
+        if (outcome.kind === 'ack') {
+          // Do not clear delivery counts here. BullMQ only records completion
+          // after this processor returns; clearing first let a crash before
+          // that record redeliver with attempt 1. Cleanup runs on `completed`.
+          return;
+        }
+
+        if (outcome.kind === 'handoff') {
+          // BullMQ must accept the delay before we count a handoff. Incrementing
+          // first let a lost lock bump handoffs even though moveToDelayed then
+          // threw, so the next delivery kept the same attempt. Owner-gate the
+          // incr so a successor that already claimed the message is untouched.
+          await job.moveToDelayed(Date.now(), token);
+          await client.eval(
+            INCR_HANDOFF_IF_OWNER_SCRIPT,
+            2,
+            ownKey,
+            hoKey,
+            deliveryToken,
+            String(COUNT_TTL_SECONDS)
+          );
+          await releaseGate();
+          throw new DelayedError();
+        }
+
+        if (outcome.kind === 'redeliver') {
+          await releaseGate();
+          await job.moveToDelayed(Date.now() + outcome.delayMs, token);
+          throw new DelayedError();
+        }
+
+        throw new Error(failureDetail || `Job ${jobId} delivery failed`);
       } catch (err) {
         if (!(err instanceof DelayedError)) {
-          debug(`Job ${job.id} failed:`, err);
+          debug(`Job ${jobId} failed:`, err);
         }
         throw err;
+      } finally {
+        await releaseGate();
       }
     };
   }
@@ -214,27 +395,42 @@ export async function createQueue(options: {
       opts?: QueueOptions
     ): Promise<{ messageId: MessageId }> {
       const messageId = `msg_${generateUlid()}` as MessageId;
+      const cls = classifyMessage(message);
+      const mode = dedupeMode(cls, opts?.idempotencyKey);
 
       const jobOptions: JobsOptions = {};
+
+      if (cls.kind !== 'legacy') {
+        jobOptions.attempts = SPEC9_MAX_ATTEMPTS;
+        jobOptions.backoff = { type: 'spec9' };
+      }
 
       // A wait continuation is an ordinary message delivered after a delay.
       if (opts?.delaySeconds && opts.delaySeconds > 0) {
         jobOptions.delay = opts.delaySeconds * 1000;
       }
 
-      // Use BullMQ's native deduplication with TTL (Throttle mode)
-      if (opts?.idempotencyKey) {
+      if (mode === 'while-live') {
+        // BullMQ simple mode holds the deduplication key until completion or final failure.
         jobOptions.deduplication = {
-          id: opts.idempotencyKey,
+          id: opts!.idempotencyKey!,
+        };
+      } else if (mode === 'ttl-5s') {
+        jobOptions.deduplication = {
+          id: opts!.idempotencyKey!,
           ttl: idempotencyTtlMs,
         };
       }
 
       try {
-        const job = await workflowQueue.add(queueName, { payload: stringifyQueueMessage(message) }, {
-          ...jobOptions,
-          jobId: messageId,
-        });
+        const job = await workflowQueue.add(
+          queueName,
+          { payload: stringifyQueueMessage(message), cls },
+          {
+            ...jobOptions,
+            jobId: messageId,
+          }
+        );
 
         return { messageId: (job?.id ?? messageId) as MessageId };
       } catch (err) {
@@ -251,11 +447,15 @@ export async function createQueue(options: {
       prefix: QueuePrefix,
       handler: (
         message: unknown,
-        meta: { attempt: number; queueName: ValidQueueName; messageId: MessageId }
+        meta: {
+          attempt: number;
+          deliveryCount?: number;
+          queueName: ValidQueueName;
+          messageId: MessageId;
+        }
       ) => Promise<unknown>
     ): (req: Request) => Promise<Response> {
       return async (req: Request): Promise<Response> => {
-        // Parse headers
         const queueName = req.headers.get('x-vqs-queue-name') as ValidQueueName;
         const messageId = req.headers.get('x-vqs-message-id') as MessageId;
         const attemptStr = req.headers.get('x-vqs-message-attempt');
@@ -268,27 +468,29 @@ export async function createQueue(options: {
         }
 
         const attempt = parseInt(attemptStr, 10);
+        if (!Number.isFinite(attempt)) {
+          return Response.json({ error: 'Invalid attempt header' }, { status: 400 });
+        }
 
-        // Verify this handler handles this queue type
+        const deliveryCountStr = req.headers.get('x-vqs-message-delivery-count');
+        const parsedDeliveryCount =
+          deliveryCountStr !== null ? parseInt(deliveryCountStr, 10) : NaN;
+        const deliveryCount =
+          Number.isInteger(parsedDeliveryCount) && parsedDeliveryCount > 0
+            ? parsedDeliveryCount
+            : attempt;
+
         if (!queueName.startsWith(prefix)) {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
         }
 
         try {
-          // Parse the message body
           const body = parseQueueMessage(await req.text());
+          const result = await handler(body, { attempt, deliveryCount, queueName, messageId });
 
-          // Call the actual handler
-          const result = (await handler(body, { attempt, queueName, messageId })) as
-            | { timeoutSeconds?: unknown }
-            | undefined;
-
-          // The handler asks for a redelivery after a delay (0 is "now").
-          if (typeof result?.timeoutSeconds === 'number' && result.timeoutSeconds >= 0) {
-            return Response.json(
-              { timeoutSeconds: result.timeoutSeconds },
-              { status: 503 }
-            );
+          const timeoutSeconds = normalizeHandlerTimeoutSeconds(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
 
           return Response.json({ ok: true });
@@ -312,17 +514,50 @@ export async function createQueue(options: {
 
     // Workflow runs and queued steps share one queue: both are delivered to
     // the flow route, which tells them apart by the payload.
-    workflowWorker = new Worker('__wkf_workflow', createProcessor(), {
+    workflowWorker = new Worker<JobData>('__wkf_workflow', createProcessor(), {
       connection,
+      ...(bullPrefix ? { prefix: bullPrefix } : {}),
       concurrency,
+      maxStalledCount: WORKER_MAX_STALLED_COUNT,
+      settings: {
+        backoffStrategy(attemptsMade: number, type?: string, _err?: Error, job?: MinimalJob) {
+          if (type === 'spec9') {
+            const cls: MessageClass =
+              (job?.data as JobData | undefined)?.cls ?? { kind: 'step9' };
+            const delay = failureBackoffMs(cls, attemptsMade);
+            return delay === 'give-up' ? -1 : delay;
+          }
+          return 1000 * 2 ** Math.max(0, attemptsMade - 1);
+        },
+      },
     });
 
-    // Set up error handlers
+    const clearJobCounts = (jobId: string) => {
+      void getRedisClient()
+        .then((client) =>
+          client.del(deliveryCountKey(jobId), handoffCountKey(jobId), ownerKey(jobId))
+        )
+        .catch((err) => debug('Failed to clean up job counts:', err));
+    };
+
+    // Counts stay until BullMQ has accepted the terminal outcome. Clearing
+    // earlier let a crash after ack wipe counters before completion landed.
+    workflowWorker.on('completed', (job) => {
+      if (job?.id) clearJobCounts(job.id);
+    });
+
+    workflowWorker.on('failed', (job) => {
+      // Final failure: no further deliveries. Drop leftover counters and the
+      // owner marker. A stale in-flight delivery cannot revive the job.
+      if (job?.id && typeof job.finishedOn === 'number') {
+        clearJobCounts(job.id);
+      }
+    });
+
     workflowWorker.on('error', (err) => {
       debug('Workflow worker error:', err);
     });
 
-    // Wait for the worker to be ready
     await workflowWorker.waitUntilReady();
 
     isStarted = true;
@@ -335,10 +570,7 @@ export async function createQueue(options: {
   async function close(): Promise<void> {
     debug('Closing queue workers...');
 
-    // Close workers first (gracefully waits for in-progress jobs)
     await workflowWorker?.close();
-
-    // Then close the queue
     await workflowQueue.close();
 
     isStarted = false;

@@ -187,7 +187,8 @@ export function createWorld(config: TursoWorldConfig = {}): World {
 
         // Note: Schema must be created by running: pnpm exec workflow-turso-setup
         // Create components
-        const storage = createStorage({ client });
+        const streamer = createStreamer({ client });
+        const storage = createStorage({ client, purgeRunStreams: streamer.purgeRunStreams });
         const queueResult = createQueue({
           client,
           auth: queueAuth,
@@ -197,7 +198,6 @@ export function createWorld(config: TursoWorldConfig = {}): World {
           maxRetries: config.maxRetries,
           pollIntervalMs: config.pollIntervalMs,
         });
-        const streamer = createStreamer({ client });
 
         return {
           storage,
@@ -212,9 +212,20 @@ export function createWorld(config: TursoWorldConfig = {}): World {
   }
 
   const storage = async (): Promise<Storage> => (await ensureInitialized()).storage;
+  const capabilities = {
+    inBandFence: true,
+    maxConcurrency: true,
+    rateLimits: true,
+    hookRetention: { active: true },
+    hookForceClaim: true,
+  } as const;
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, {
+      inBandFence: capabilities.inBandFence,
+      rateLimits: capabilities.rateLimits,
+    }),
+    capabilities,
 
     // =========================================================================
     // STORAGE

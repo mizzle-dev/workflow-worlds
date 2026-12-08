@@ -118,15 +118,20 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           });
         }
 
-        const [storageResult, queueResult, streamerResult] = await Promise.all([
-          createStorage({ redis: client, config }),
+        const [streamerResult, queueResult] = await Promise.all([
+          createStreamer({ redis: client, config }),
           createQueue({
             redisUrl,
+            redis: client,
             config,
             auth: queueAuth,
           }),
-          createStreamer({ redis: client, config }),
         ]);
+        const storageResult = await createStorage({
+          redis: client,
+          config,
+          purgeRunStreams: streamerResult.purgeRunStreams,
+        });
 
         debug('Initialization complete');
 
@@ -145,9 +150,20 @@ export function createWorld(config: RedisWorldConfig = {}): World {
 
   const storage = async (): Promise<Storage> => (await ensureInitialized()).storage;
   const streams = async () => (await ensureInitialized()).streamer.streams;
+  const capabilities = {
+    inBandFence: true,
+    maxConcurrency: true,
+    rateLimits: true,
+    hookRetention: { active: true },
+    hookForceClaim: true,
+  } as const;
 
   return {
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, {
+      inBandFence: capabilities.inBandFence,
+      rateLimits: capabilities.rateLimits,
+    }),
+    capabilities,
 
     // =========================================================================
     // STORAGE

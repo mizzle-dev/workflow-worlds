@@ -11,7 +11,7 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { RedisContainer } from '@testcontainers/redis';
-import { beforeAll, afterAll } from 'vitest';
+import { beforeAll, afterAll, expect } from 'vitest';
 import { Redis } from 'ioredis';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -36,6 +36,10 @@ async function waitForRedisReady(client: Redis, timeoutMs = 15_000): Promise<voi
 }
 
 beforeAll(async () => {
+  if (expect.getState().testPath?.endsWith('.unit.test.ts')) {
+    return;
+  }
+
   // Skip testcontainers if env var is already set (e.g., GitHub Actions services)
   if (process.env.WORKFLOW_REDIS_URI) {
     console.log('[test] Using existing Redis:', process.env.WORKFLOW_REDIS_URI);
@@ -105,4 +109,20 @@ export async function createStreamer() {
     config: { keyPrefix: 'test-extended' },
   });
   return { streamer };
+}
+
+/** Storage and streams on one backend, wired as `createWorld` wires them. */
+export async function createStorageWithStreams() {
+  const client = getRedisClient();
+  await waitForRedisReady(client);
+  const config = { keyPrefix: 'test-extended' };
+  const { createStreamer } = await import(join(__dirname, '..', 'dist', 'streamer.js'));
+  const { createStorage } = await import(join(__dirname, '..', 'dist', 'storage.js'));
+  const streamer = await createStreamer({ redis: client, config });
+  const { storage } = await createStorage({
+    redis: client,
+    config,
+    purgeRunStreams: streamer.purgeRunStreams,
+  });
+  return { world: { ...storage, ...streamer.streamer }, cleanup: streamer.close };
 }

@@ -29,6 +29,34 @@
       "when": 1792018111923,
       "tag": "0003_v5_slot_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796620582448,
+      "tag": "0004_add_run_expired_at",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1796679738938,
+      "tag": "0005_spec9_in_band_fence",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1796681221478,
+      "tag": "0006_spec10_rate_limits",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796686097097,
+      "tag": "0007_hook_capabilities",
+      "breakpoints": true
     }
   ]
 }

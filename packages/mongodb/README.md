@@ -32,10 +32,57 @@ const world = createWorld({
   mongoUrl: 'mongodb://localhost:27017',
   databaseName: 'workflow', // optional, defaults to 'workflow'
 });
-
-// Use with the Workflow runtime
-export default world;
 ```
+
+To use this World, set `WORKFLOW_TARGET_WORLD=@workflow-worlds/mongodb`, or pass the World to `setWorld()` from `workflow/runtime` at startup. On a long-running server, also call `await world.start()` to run the queue workers.
+
+## Deploy to a serverless platform
+
+On Vercel, Netlify, and other platforms that run your app as functions, do both of these steps.
+
+### Register the World in code
+
+The runtime loads the package named by `WORKFLOW_TARGET_WORLD` with a `require()` that bundlers don't follow. The build leaves `@workflow-worlds/mongodb` out of the deployed function, and the first workflow call fails with `Cannot find module '@workflow-worlds/mongodb'`. To include the package, import it at startup and pass the World to `setWorld()`. Keep `WORKFLOW_TARGET_WORLD=@workflow-worlds/mongodb` set for the build and at run time. If it is unset, the Next.js plugin sets it to `vercel` on Vercel and `local` elsewhere.
+
+In Next.js, add `instrumentation.ts` next to your `app` directory:
+
+```typescript
+import { setWorld } from 'workflow/runtime';
+import { createWorld } from '@workflow-worlds/mongodb';
+
+export async function register() {
+  if (process.env.NEXT_RUNTIME === 'nodejs') {
+    setWorld(createWorld());
+  }
+}
+```
+
+In Nitro v3, add a plugin and list it in `plugins` in `nitro.config.ts`:
+
+```typescript
+import { definePlugin } from 'nitro';
+import { setWorld } from 'workflow/runtime';
+import { createWorld } from '@workflow-worlds/mongodb';
+
+export default definePlugin(() => {
+  setWorld(createWorld());
+});
+```
+
+### Run the queue workers in a long-running process
+
+In a function, the World only stores messages in `queue_messages`. The workers that deliver messages to `/.well-known/workflow/v1/flow` start when you call `world.start()`, and they stop when the process exits. A function exits after its request, so with no worker running, every run stays `pending`.
+
+Run a worker on a host that keeps a process alive, such as a container or a VM. Set `WORKFLOW_MONGODB_URI` in both the deployed app and the worker, so that both use the same database. Set `baseUrl`, or `WORKFLOW_SERVICE_URL`, to the URL of your deployed app:
+
+```typescript
+import { createWorld } from '@workflow-worlds/mongodb';
+
+const world = createWorld({ baseUrl: 'https://your-app.example.com' });
+await world.start();
+```
+
+The worker calls the flow route over the public network, and the runtime does not authenticate those calls. [Protect the route](https://github.com/mizzle-dev/workflow-worlds#workflow-5-status) at the network edge, for example by allowing only the worker's IP address.
 
 ## Configuration
 
