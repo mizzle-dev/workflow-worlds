@@ -28,6 +28,8 @@ export type Guard =
   | { t: 'absent'; k: string }
   /** A string key holds exactly this value (a missing or expired key fails). */
   | { t: 'key_eq'; k: string; v: string }
+  /** A sorted set holds exactly this many members (0 matches a missing key). */
+  | { t: 'zcard_eq'; k: string; v: number }
   /** A hash field holds exactly this value; `null` means the field is unset. */
   | { t: 'field_eq'; k: string; f: string; v: string | null }
   /** A hash field is unset or sorts at or before `v` (ISO timestamps). */
@@ -125,6 +127,8 @@ local function checkGuard(g)
     return redis.call('EXISTS', g.k) == 0
   elseif g.t == 'key_eq' then
     return redis.call('GET', g.k) == g.v
+  elseif g.t == 'zcard_eq' then
+    return redis.call('ZCARD', g.k) == g.v
   elseif g.t == 'field_eq' then
     local value = redis.call('HGET', g.k, g.f)
     if g.v == cjson.null then

@@ -333,6 +333,43 @@ export function hookCapabilityTests(options: HookCapabilityTestOptions) {
         expect(hook.metadata).toMatchObject({ expiredAt: expect.any(String) });
         expect((hook.metadata as Record<string, unknown>).secret).toBeUndefined();
       });
+
+      test('R9: hooks.list advances past a cursor whose retained hook has since lapsed', async () => {
+        const runId = await startedRun(storage, 'retention-cursor-lapsed');
+        const longUntil = new Date(Date.now() + 60_000);
+        const shortUntil = new Date(Date.now() + 300);
+        const suffix = unique('cur');
+        const a = `whook_1_${suffix}`;
+        const b = `whook_2_${suffix}`;
+        const c = `whook_3_${suffix}`;
+        await createHook(storage, runId, a, unique('cur-a'), { tokenRetentionUntil: longUntil });
+        await createHook(storage, runId, b, unique('cur-b'), { tokenRetentionUntil: shortUntil });
+        await createHook(storage, runId, c, unique('cur-c'), { tokenRetentionUntil: longUntil });
+        await completeRun(storage, runId, { done: true });
+
+        const page1 = await storage.hooks.list({ runId, pagination: { limit: 1 } });
+        expect(page1.data.map((h) => h.hookId)).toEqual([a]);
+        expect(page1.hasMore).toBe(true);
+
+        const page2 = await storage.hooks.list({
+          runId,
+          pagination: { limit: 1, cursor: page1.cursor! },
+        });
+        expect(page2.data.map((h) => h.hookId)).toEqual([b]);
+        expect(page2.hasMore).toBe(true);
+
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.max(0, shortUntil.getTime() - Date.now()) + 150)
+        );
+
+        const page3 = await storage.hooks.list({
+          runId,
+          pagination: { limit: 1, cursor: page2.cursor! },
+        });
+        expect(page3.data.map((h) => h.hookId)).toEqual([c]);
+        expect(page3.hasMore).toBe(false);
+        expect(page3.cursor).toBeNull();
+      });
     });
 
     describe.runIf(options.capabilities?.hookForceClaim)('hookForceClaim', () => {

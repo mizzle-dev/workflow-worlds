@@ -1890,23 +1890,41 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
             throw new EntityConflictError(`Hook "${hookId}" already created`);
           }
           if (decision.kind === 'conflict') {
-            const { events } = await commitWith(runId, fence9, async () => ({
-              value: undefined,
-              events: [
-                {
-                  ...body,
-                  eventType: 'hook_conflict',
-                  eventData: {
-                    token,
-                    conflictingRunId: decision.conflictingRunId,
-                    ...(decision.forceRefusedReason && {
-                      forceRefusedReason: decision.forceRefusedReason,
-                    }),
+            const { value: committed, events } = await commitWith(runId, fence9, async (session) => {
+              if (
+                await eventsCollection.findOne(
+                  { runId, correlationId: hookId, eventType: 'hook_created' },
+                  { projection: { _id: 1 }, session }
+                )
+              ) {
+                throw new EntityConflictError(`Hook "${hookId}" already created`);
+              }
+              const stillHeld = await hooksCollection.findOne(
+                { hookId: holder!.hookId, token, ...holdingToken(wallNow) },
+                { projection: { _id: 1 }, session }
+              );
+              if (!stillHeld) return { value: false, events: [] };
+              await ensureRunAlive(runId, session, async () => undefined);
+              return {
+                value: true,
+                events: [
+                  {
+                    ...body,
+                    eventType: 'hook_conflict',
+                    eventData: {
+                      token,
+                      conflictingRunId: decision.conflictingRunId,
+                      ...(decision.forceRefusedReason && {
+                        forceRefusedReason: decision.forceRefusedReason,
+                      }),
+                    },
                   },
-                },
-              ],
-            }));
-            return finish(events[0], {}, events.length);
+                ],
+              };
+            });
+            if (committed) return finish(events[0], {}, events.length);
+            await lostRoundBackoff(attempt);
+            continue;
           }
           const hook: Hook = {
             runId,

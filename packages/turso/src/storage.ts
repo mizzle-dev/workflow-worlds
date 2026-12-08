@@ -480,7 +480,11 @@ export function createStorage(config: StorageConfig): Storage {
     inBandAtCreation?: true;
     fencedRun?: boolean;
     /** `hookReceivable`: the hook belongs to this run and the run is alive. */
-    guard?: 'changed' | 'runAlive' | { hookReceivable: string };
+    guard?:
+      | 'changed'
+      | 'runAlive'
+      | { hookReceivable: string }
+      | { hookConflict: { hookId: string; holderHookId: string; token: string; nowStr: string } };
   }): InStatement {
     const idSql = opts.eventId === undefined ? slotIdExpr() : '?';
     const idArgs: InValue[] = opts.eventId === undefined ? [opts.runId] : [opts.eventId];
@@ -503,9 +507,21 @@ export function createStorage(config: StorageConfig): Storage {
     } else if (opts.guard === 'runAlive') {
       where = `WHERE (SELECT status FROM workflow_runs WHERE run_id = ?) NOT IN ${TERMINAL_RUN_SQL}`;
       whereArgs.push(opts.runId);
-    } else if (opts.guard) {
+    } else if (opts.guard && 'hookReceivable' in opts.guard) {
       where = `WHERE EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ? AND run_id = ?) AND ${RUN_ALIVE_SQL}`;
       whereArgs.push(opts.guard.hookReceivable, opts.runId, opts.runId);
+    } else if (opts.guard) {
+      where = `WHERE ${RUN_ALIVE_SQL}
+        AND NOT EXISTS (SELECT 1 FROM workflow_events WHERE run_id = ? AND correlation_id = ? AND type = 'hook_created')
+        AND EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ? AND token = ? AND ${HOLDS_TOKEN_SQL})`;
+      whereArgs.push(
+        opts.runId,
+        opts.runId,
+        opts.guard.hookConflict.hookId,
+        opts.guard.hookConflict.holderHookId,
+        opts.guard.hookConflict.token,
+        opts.guard.hookConflict.nowStr
+      );
     }
     return {
       sql: `INSERT INTO workflow_events (run_id, event_id, type, correlation_id, payload, spec_version, seq_in_band, created_at)
@@ -1796,102 +1812,111 @@ export function createStorage(config: StorageConfig): Storage {
                       }),
                     },
                   },
+                  guard: {
+                    hookConflict: {
+                      hookId,
+                      holderHookId: holder!.hookId,
+                      token,
+                      nowStr: wallNowStr,
+                    },
+                  },
                 }),
               ],
               batchFence
             );
-            return finish(result.rows[0], {}, 1);
-          }
-
-          // The first statement checks every premise the decision read; each
-          // later one runs only if the one before it wrote, so a stale read
-          // writes nothing and the loop decides again.
-          const statements: InStatement[] = [];
-          let claimedFrom: HookClaimedFrom | undefined;
-          let victimDisposedSameRun = false;
-          if (decision.kind === 'takeover') {
-            const { victim } = decision;
-            claimedFrom = decision.claimedFrom;
-            statements.push({
-              // `release_at` is written once, when the victim's run ends, so
-              // an unchanged value means an unchanged lifecycle.
-              sql: `DELETE FROM workflow_hooks
-                    WHERE hook_id = ? AND run_id = ? AND token = ? AND release_at IS ?
-                      AND ${RUN_ALIVE_SQL}
-                      AND NOT EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ?)`,
-              args: [victim.hookId, victim.runId, token, holder!.releaseAt, runId, hookId],
-            });
-            if (victim.live) {
-              victimDisposedSameRun = victim.runId === runId;
-              statements.push(
-                appendEventStatement({
-                  runId: victim.runId,
-                  eventType: 'hook_disposed',
-                  correlationId: victim.hookId,
-                  payload: { eventData: { token, forceClaimedBy: { runId, hookId } } },
-                  specVersion: holder!.run.specVersion ?? eventSpecVersion,
-                  createdAt: atStr,
-                  inBand: victimDisposedSameRun && fence9.kind === 'in-band',
-                  fencedRun: isFencedRunModel(runModel(holder!.run.specVersion)),
-                  guard: 'changed',
-                })
-              );
+            if (result.rows.length > 0) {
+              return finish(result.rows[0], {}, 1);
             }
           } else {
-            // A retained hook whose release time has passed still has its row.
-            statements.push({
-              sql: 'DELETE FROM workflow_hooks WHERE token = ? AND release_at <= ?',
-              args: [token, wallNowStr],
-            });
-          }
-          statements.push(
-            {
-              sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, token_retention_until, claimed_from, created_at, updated_at)
-                    SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, ?, ?, ?, ?, ?, ?
-                    WHERE ${claimedFrom ? 'changes() > 0' : RUN_ALIVE_SQL}`,
-              args: [
-                hookId,
-                runId,
-                token,
-                encodeCbor(data.eventData.metadata),
-                eventSpecVersion,
-                data.eventData.isWebhook === undefined ? null : data.eventData.isWebhook ? 1 : 0,
-                data.eventData.isSystem ? 1 : 0,
-                toIso(data.eventData.tokenRetentionUntil),
-                claimedFrom ? encodeCbor(claimedFrom) : null,
-                atStr,
-                atStr,
-                ...(claimedFrom ? [] : [runId]),
-              ],
-            },
-            append({
-              payload: {
-                eventData: claimedFrom
-                  ? { ...data.eventData, forceClaimedFrom: claimedFrom }
-                  : data.eventData,
+            // The first statement checks every premise the decision read; each
+            // later one runs only if the one before it wrote, so a stale read
+            // writes nothing and the loop decides again.
+            const statements: InStatement[] = [];
+            let claimedFrom: HookClaimedFrom | undefined;
+            let victimDisposedSameRun = false;
+            if (decision.kind === 'takeover') {
+              const { victim } = decision;
+              claimedFrom = decision.claimedFrom;
+              statements.push({
+                // `release_at` is written once, when the victim's run ends, so
+                // an unchanged value means an unchanged lifecycle.
+                sql: `DELETE FROM workflow_hooks
+                      WHERE hook_id = ? AND run_id = ? AND token = ? AND release_at IS ?
+                        AND ${RUN_ALIVE_SQL}
+                        AND NOT EXISTS (SELECT 1 FROM workflow_hooks WHERE hook_id = ?)`,
+                args: [victim.hookId, victim.runId, token, holder!.releaseAt, runId, hookId],
+              });
+              if (victim.live) {
+                victimDisposedSameRun = victim.runId === runId;
+                statements.push(
+                  appendEventStatement({
+                    runId: victim.runId,
+                    eventType: 'hook_disposed',
+                    correlationId: victim.hookId,
+                    payload: { eventData: { token, forceClaimedBy: { runId, hookId } } },
+                    specVersion: holder!.run.specVersion ?? eventSpecVersion,
+                    createdAt: atStr,
+                    inBand: victimDisposedSameRun && fence9.kind === 'in-band',
+                    fencedRun: isFencedRunModel(runModel(holder!.run.specVersion)),
+                    guard: 'changed',
+                  })
+                );
+              }
+            } else {
+              // A retained hook whose release time has passed still has its row.
+              statements.push({
+                sql: 'DELETE FROM workflow_hooks WHERE token = ? AND release_at <= ?',
+                args: [token, wallNowStr],
+              });
+            }
+            statements.push(
+              {
+                sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, token_retention_until, claimed_from, created_at, updated_at)
+                      SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, ?, ?, ?, ?, ?, ?
+                      WHERE ${claimedFrom ? 'changes() > 0' : RUN_ALIVE_SQL}
+                      RETURNING *`,
+                args: [
+                  hookId,
+                  runId,
+                  token,
+                  encodeCbor(data.eventData.metadata),
+                  eventSpecVersion,
+                  data.eventData.isWebhook === undefined ? null : data.eventData.isWebhook ? 1 : 0,
+                  data.eventData.isSystem ? 1 : 0,
+                  toIso(data.eventData.tokenRetentionUntil),
+                  claimedFrom ? encodeCbor(claimedFrom) : null,
+                  atStr,
+                  atStr,
+                  ...(claimedFrom ? [] : [runId]),
+                ],
               },
-              guard: 'changed',
-            })
-          );
-
-          let eventRows: Row[] = [];
-          try {
-            const results = await writeBatch(statements, batchFence);
-            eventRows = results[results.length - 1].rows;
-          } catch (error) {
-            // The token or the hook ID was taken after the read.
-            if (!isUniqueViolation(error)) throw error;
-          }
-          if (eventRows.length > 0) {
-            const hookRow = await client.execute({
-              sql: 'SELECT * FROM workflow_hooks WHERE hook_id = ?',
-              args: [hookId],
-            });
-            return finish(
-              eventRows[0],
-              { hook: filterHook(rowToHook(hookRow.rows[0]), entityRD) },
-              victimDisposedSameRun ? 2 : 1
+              append({
+                payload: {
+                  eventData: claimedFrom
+                    ? { ...data.eventData, forceClaimedFrom: claimedFrom }
+                    : data.eventData,
+                },
+                guard: 'changed',
+              })
             );
+
+            let hookRows: Row[] = [];
+            let eventRows: Row[] = [];
+            try {
+              const results = await writeBatch(statements, batchFence);
+              hookRows = results[results.length - 2].rows;
+              eventRows = results[results.length - 1].rows;
+            } catch (error) {
+              // The token or the hook ID was taken after the read.
+              if (!isUniqueViolation(error)) throw error;
+            }
+            if (eventRows.length > 0) {
+              return finish(
+                eventRows[0],
+                { hook: filterHook(rowToHook(hookRows[0]), entityRD) },
+                victimDisposedSameRun ? 2 : 1
+              );
+            }
           }
 
           const missed = await client.execute({

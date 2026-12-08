@@ -1538,7 +1538,11 @@ export async function createStorage(options: {
           const { event, allocated } = await commitOrRetry(
             runId,
             {
-              guards: [runAlive, { t: 'key_eq', k: tokenKey, v: holder!.hookId }],
+              guards: [
+                runAlive,
+                { t: 'key_eq', k: tokenKey, v: holder!.hookId },
+                { t: 'zcard_eq', k: keys.eventsCorrelation(runId, hookId), v: priorIds.length },
+              ],
               ops: [],
               event: eventAppend(runId, conflictBody, hookId),
               fence: fencePlan,
@@ -1563,10 +1567,11 @@ export async function createStorage(options: {
           isSystem: data.eventData.isSystem,
           tokenRetentionUntil,
         };
-        const guards: Guard[] = [runAlive, { t: 'absent', k: keys.hook(hookId) }];
-        if (priorIds.length === 0) {
-          guards.push({ t: 'absent', k: keys.eventsCorrelation(runId, hookId) });
-        }
+        const guards: Guard[] = [
+          runAlive,
+          { t: 'absent', k: keys.hook(hookId) },
+          { t: 'zcard_eq', k: keys.eventsCorrelation(runId, hookId), v: priorIds.length },
+        ];
         const ops: Op[] = [];
         const events: EventAppend[] = [];
         if (decision.kind === 'create') {
@@ -2007,10 +2012,13 @@ export async function createStorage(options: {
           const exists = (await existsPipeline.exec()) ?? [];
           hookIds = hookIds.filter((_, i) => exists[i]?.[1] === 1);
         }
+        const sortOrder = params.pagination?.sortOrder ?? 'asc';
         hookIds.sort();
-        if (params.pagination?.sortOrder === 'desc') hookIds.reverse();
-        const start = cursor ? hookIds.indexOf(cursor) + 1 : 0;
-        const pageIds = hookIds.slice(start, start + limit + 1);
+        if (sortOrder === 'desc') hookIds.reverse();
+        const start = cursor
+          ? hookIds.findIndex((id) => (sortOrder === 'desc' ? id < cursor : id > cursor))
+          : 0;
+        const pageIds = start === -1 ? [] : hookIds.slice(start, start + limit + 1);
         const hasMore = pageIds.length > limit;
 
         const pipeline = redis.pipeline();
