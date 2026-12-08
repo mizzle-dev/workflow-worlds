@@ -21,7 +21,12 @@ import {
 } from '@workflow/world';
 import type { Collection, ChangeStream, MongoClient } from 'mongodb';
 import { z } from 'zod';
-import type { QueueAuth, QueueAuthConfig } from './queue-auth.js';
+import {
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuth,
+  type QueueAuthConfig,
+} from './queue-auth.js';
 import {
   attemptOf,
   classifyMessage,
@@ -313,16 +318,23 @@ export async function storeQueueAuthKey(
 ): Promise<string> {
   const keys = client.db(databaseName).collection<{ _id: string; key: string }>('queue_auth');
   try {
-    await keys.updateOne(
+    const doc = await keys.findOneAndUpdate(
       { _id: QUEUE_AUTH_KEY_ID },
       { $setOnInsert: { key: candidate } },
-      { upsert: true }
+      { upsert: true, returnDocument: 'after', maxTimeMS: 4_000 }
     );
+    if (doc?.key) return doc.key;
   } catch (error) {
-    // Two concurrent upserts: the loser's insert hits the winner's _id.
-    if ((error as { code?: number }).code !== 11000) throw error;
+    const code = (error as { code?: number }).code;
+    // Concurrent first-writer upserts or implicit collection creation races.
+    if (code !== 11000 && code !== 48 && code !== 112) throw error;
   }
-  return (await keys.findOne({ _id: QUEUE_AUTH_KEY_ID }))?.key as string;
+  return (
+    await keys.findOne(
+      { _id: QUEUE_AUTH_KEY_ID },
+      { readPreference: 'primary', maxTimeMS: 4_000 }
+    )
+  )?.key as string;
 }
 
 /**
@@ -711,6 +723,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         const attempt = attemptOf({ deliveryCount, handoffs });
 
         let handlerResult: HandlerResult;
+        let authRefused = false;
         let failureError: { message: string; status?: number } = { message: 'Handler failed' };
 
         try {
@@ -718,6 +731,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
             `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
             {
               method: 'POST',
+              redirect: 'error',
               headers: {
                 'content-type': 'application/json',
                 'x-vqs-queue-name': current.queueName,
@@ -730,7 +744,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
               signal: abortController.signal,
             }
           );
-          await auth?.onResponse(response);
+          authRefused = (await auth?.onResponse(response)) ?? false;
 
           if (response.ok) {
             handlerResult = { ok: true };
@@ -801,7 +815,11 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         }
 
         const nextFailures = (current.failures ?? 0) + 1;
-        const backoff = failureBackoffMs(cls, nextFailures, current.maxRetries ?? maxRetries);
+        const backoff = authRefused
+          ? nextFailures >= QUEUE_AUTH_MAX_REFUSAL_RETRIES
+            ? 'give-up'
+            : QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
+          : failureBackoffMs(cls, nextFailures, current.maxRetries ?? maxRetries);
         await failMessage(current.messageId, lockToken, failureError, nextFailures, backoff);
         debug('Message processing failed:', {
           messageId: current.messageId,

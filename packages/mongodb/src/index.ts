@@ -111,9 +111,11 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
   const resolvedConfig = { ...config, useChangeStreams, inBandFence };
 
   // Registered now, not on first use: this process's flow route checks
-  // deliveries before anything else touches the database.
+  // deliveries before anything else touches the database. Kept independent of
+  // ensureInitialized() so a transient outage on a forged request cannot poison
+  // World initialization.
   const queueAuth = createQueueAuth(`mongodb:${mongoUri}/${databaseName}`, config, async (candidate) => {
-    await ensureInitialized();
+    await client.connect();
     return storeQueueAuthKey(client, databaseName, candidate);
   });
 
@@ -154,7 +156,10 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
           startQueue: queueResult.start,
           closeQueue: queueResult.close,
         };
-      })();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
     }
     return initPromise;
   }

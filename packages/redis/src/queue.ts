@@ -10,6 +10,7 @@
 import {
   DelayedError,
   Queue,
+  UnrecoverableError,
   Worker,
   Job,
   type ConnectionOptions,
@@ -27,7 +28,11 @@ import {
   type QueuePrefix,
   type ValidQueueName,
 } from '@workflow/world';
-import type { QueueAuth, QueueAuthConfig } from './queue-auth.js';
+import {
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  type QueueAuth,
+  type QueueAuthConfig,
+} from './queue-auth.js';
 import {
   attemptOf,
   classifyMessage,
@@ -143,18 +148,26 @@ export interface QueueConfig extends QueueAuthConfig {
   httpTimeoutMs?: number;
 }
 
+const STORE_QUEUE_AUTH_KEY_SCRIPT = `
+redis.call('SET', KEYS[1], ARGV[1], 'NX')
+return redis.call('GET', KEYS[1])
+`;
+
 /**
  * The queue auth key every process on this Redis shares: the first process
- * to get here stores its candidate, and every one reads that back.
+ * to get here stores its candidate, and every one reads that back atomically.
  */
 export async function storeQueueAuthKey(
   redis: Redis,
   keyPrefix: string,
   candidate: string
 ): Promise<string> {
-  const key = `${keyPrefix}:queue-auth-key`;
-  await redis.set(key, candidate, 'NX');
-  return (await redis.get(key)) as string;
+  return (await redis.eval(
+    STORE_QUEUE_AUTH_KEY_SCRIPT,
+    1,
+    `${keyPrefix}:queue-auth-key`,
+    candidate
+  )) as string;
 }
 
 /**
@@ -292,11 +305,13 @@ export async function createQueue(options: {
         const baseUrl = getBaseUrl(config.baseUrl);
         const url = `${baseUrl}${WORKFLOW_FLOW_ROUTE}`;
         let handlerResult: HandlerResult;
+        let authRefused = false;
         let failureDetail = '';
 
         try {
           const response = await fetch(url, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'content-type': 'application/json',
               'x-vqs-queue-name': job.name,
@@ -308,7 +323,7 @@ export async function createQueue(options: {
             body: job.data.payload,
             signal: AbortSignal.timeout(httpTimeoutMs),
           });
-          await auth?.onResponse(response);
+          authRefused = (await auth?.onResponse(response)) ?? false;
 
           if (response.ok) {
             handlerResult = { ok: true };
@@ -364,6 +379,12 @@ export async function createQueue(options: {
           await releaseGate();
           await job.moveToDelayed(Date.now() + outcome.delayMs, token);
           throw new DelayedError();
+        }
+
+        if (authRefused && job.attemptsMade + 1 >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+          throw new UnrecoverableError(
+            failureDetail || `Job ${jobId} delivery refused as unauthenticated`
+          );
         }
 
         throw new Error(failureDetail || `Job ${jobId} delivery failed`);

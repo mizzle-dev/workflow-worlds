@@ -155,13 +155,15 @@ Every process that sends or receives deliveries must use the same key. The World
 2. The `WORKFLOW_QUEUE_AUTH_SECRET` environment variable.
 3. A random key stored in the `queue_auth` collection, in the document with `_id: 'queue-auth-key'`. The first process to need it stores it, and every other process on the same database reads it.
 
-The secret must be at least 32 characters. To make one, run `openssl rand -base64 32`.
+The secret must contain at least 32 non-whitespace characters. To make one, run `openssl rand -base64 32`.
 
-**Workers in other processes or on other machines.** With the default, there is nothing to set: each process that connects to the same database uses the same key. If you set `WORKFLOW_QUEUE_AUTH_SECRET`, set the same value on the app and on every worker. A worker with a different secret has its deliveries refused, and it marks each message failed after its retries run out.
+**Workers in other processes or on other machines.** With the default, there is nothing to set: each process that connects to the same database uses the same key. If you set `WORKFLOW_QUEUE_AUTH_SECRET`, set the same value on the app and on every worker. A worker with a different secret has its deliveries refused, and it marks each message failed after a short retry limit (3 attempts). Use HTTPS for `WORKFLOW_SERVICE_URL` / `baseUrl` when workers connect over a network; outgoing deliveries reject HTTP redirects so `x-workflow-auth` is never forwarded.
 
-**Rotating the key.** To rotate a stored key, delete it. The next process that needs a key stores a new one. A sender holding the old key is refused once, reloads, and retries. To rotate a secret, change it everywhere and restart.
+**Rotating the key.** To rotate a stored key, delete it. Warm processes cache the stored key for at most 60 seconds before re-reading from storage, so an old key stops being accepted within 60 seconds (or immediately after restarting replicas). A sender holding the old key reloads on a refusal and retries. To rotate a secret, change it everywhere and restart.
 
-Anyone who can read the database can read the stored key. They can already change runs directly, so the key gives them no new access. Use `WORKFLOW_QUEUE_AUTH_SECRET` if you want the key kept out of the database.
+Anyone who can read `queue_auth`—including a read-only database principal—can read the stored key and send authenticated queue deliveries. Use `WORKFLOW_QUEUE_AUTH_SECRET` if you want to keep the key out of the database.
+
+Queue authentication in `@workflow/utils` is process-wide: the flow route accepts any key source registered in the same process, so keep one queue trust domain per process.
 
 To turn the check off on a trusted network, set `WORKFLOW_QUEUE_AUTH=off` on the app. The runtime refuses this setting while dynamic workflows are enabled.
 

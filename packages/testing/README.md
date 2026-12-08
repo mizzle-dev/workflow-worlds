@@ -139,7 +139,7 @@ eventSourcingTests({
 |-------|-------|-------------|
 | `serializationTests` | 8 | Date objects, nested data, event ordering/shape |
 | `queueTests` | 4 | deployment ID and idempotent queueing |
-| `queueAuthTests` | 3 | Cross-process queue auth key, shared secret, short secret refused |
+| `queueAuthTests` | 4 | Cross-process queue auth key, shared secret, redirect blocking, invalid secrets refused |
 | `hookCleanupTests` | 6 | Token cleanup, reuse, conflict behavior |
 | `streamerTests` | 7 | Binary chunks, named streams, stream indexing |
 | `outputPreservationTests` | 14 | Run/step output and input preservation |

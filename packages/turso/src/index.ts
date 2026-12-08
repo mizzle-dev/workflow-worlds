@@ -123,7 +123,10 @@ async function configureLocalSqlitePragmas(
   const init = (async () => {
     await client.execute('PRAGMA journal_mode = WAL');
     await client.execute('PRAGMA busy_timeout = 5000');
-  })();
+  })().catch((error) => {
+    connections.pragmaInit.delete(cacheKey);
+    throw error;
+  });
 
   connections.pragmaInit.set(cacheKey, init);
   await init;
@@ -164,9 +167,11 @@ export function createWorld(config: TursoWorldConfig = {}): World {
   const client = getOrCreateClient(databaseUrl, authToken);
 
   // Registered now, not on first use: this process's flow route checks
-  // deliveries before anything else touches the database.
+  // deliveries before anything else touches the database. Kept independent of
+  // ensureInitialized() so a transient outage on a forged request cannot poison
+  // World initialization.
   const queueAuth = createQueueAuth(`turso:${databaseUrl}`, config, async (candidate) => {
-    await ensureInitialized();
+    await configureLocalSqlitePragmas(clientCacheKey, client, databaseUrl);
     return storeQueueAuthKey(client, candidate);
   });
 
@@ -206,7 +211,10 @@ export function createWorld(config: TursoWorldConfig = {}): World {
           startQueue: queueResult.start,
           closeQueue: queueResult.close,
         };
-      })();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
     }
     return initPromise;
   }

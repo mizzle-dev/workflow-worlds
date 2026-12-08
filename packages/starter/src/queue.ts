@@ -17,7 +17,12 @@ import {
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { z } from 'zod';
-import { createQueueAuth, type QueueAuthConfig } from './queue-auth.js';
+import {
+  createQueueAuth,
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuthConfig,
+} from './queue-auth.js';
 import {
   attemptOf,
   classifyMessage,
@@ -181,12 +186,15 @@ export function createQueue(config: QueueConfig = {}): {
     timers.add(timer);
   }
 
-  async function deliverOnce(msg: BufferedMessage): Promise<HandlerResult> {
+  async function deliverOnce(
+    msg: BufferedMessage
+  ): Promise<HandlerResult & { authRefused?: boolean }> {
     msg.deliveryCount += 1;
     const attempt = attemptOf(msg);
     try {
       const response = await fetch(`${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-vqs-queue-name': msg.queueName,
@@ -197,7 +205,7 @@ export function createQueue(config: QueueConfig = {}): {
         },
         body: msg.serialized,
       });
-      await auth.onResponse(response);
+      const authRefused = await auth.onResponse(response);
 
       if (response.ok) {
         return { ok: true };
@@ -216,7 +224,7 @@ export function createQueue(config: QueueConfig = {}): {
         status: response.status,
         text,
       });
-      return { ok: false };
+      return { ok: false, authRefused };
     } catch (err) {
       debug('Network error:', err);
       return { ok: false };
@@ -253,7 +261,11 @@ export function createQueue(config: QueueConfig = {}): {
         }
 
         msg.failures += 1;
-        const backoff = failureBackoffMs(msg.cls, msg.failures);
+        const backoff = result.authRefused
+          ? msg.failures >= QUEUE_AUTH_MAX_REFUSAL_RETRIES
+            ? 'give-up'
+            : QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
+          : failureBackoffMs(msg.cls, msg.failures);
         if (backoff === 'give-up') {
           debug('Max retries reached for:', msg.queueName);
           clearLiveKey(msg);

@@ -21,6 +21,52 @@ const { clients: clientCache } = globalSingleton('@workflow-worlds/redis//connec
   clients: new Map<string, RedisClient>(),
 }));
 
+const clientIds = globalSingleton('@workflow-worlds/redis//clientIds', 1, () => ({
+  map: new WeakMap<RedisClient, number>(),
+  next: 1,
+}));
+
+function getClientInstanceId(client: RedisClient): number {
+  let id = clientIds.map.get(client);
+  if (id === undefined) {
+    id = clientIds.next++;
+    clientIds.map.set(client, id);
+  }
+  return id;
+}
+
+async function waitForRedisReady(client: RedisClient, timeoutMs: number): Promise<void> {
+  if (client.status === 'ready') return;
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      client.off('ready', onReady);
+      client.off('error', onError);
+      client.off('end', onEnd);
+    };
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error('Redis connection closed before becoming ready'));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Redis not ready after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    client.once('ready', onReady);
+    client.once('error', onError);
+    client.once('end', onEnd);
+  });
+}
+
 function getOrCreateClient(redisUrl: string): RedisClient {
   const existing = clientCache.get(redisUrl);
   if (existing) {
@@ -87,10 +133,16 @@ export function createWorld(config: RedisWorldConfig = {}): World {
 
   const keyPrefix = config.keyPrefix ?? 'workflow';
 
+  const storeId = config.client
+    ? `redis:client:${getClientInstanceId(config.client)}/${keyPrefix}`
+    : `redis:${redisUrl}/${keyPrefix}`;
+
   // Registered now, not on first use: this process's flow route checks
-  // deliveries before anything else touches Redis.
-  const queueAuth = createQueueAuth(`redis:${redisUrl}/${keyPrefix}`, config, async (candidate) => {
-    await ensureInitialized();
+  // deliveries before anything else touches Redis. Kept independent of
+  // ensureInitialized() so a transient outage on a forged request cannot poison
+  // World initialization or queue commands indefinitely.
+  const queueAuth = createQueueAuth(storeId, config, async (candidate) => {
+    await waitForRedisReady(client, 2_000);
     return storeQueueAuthKey(client, keyPrefix, candidate);
   });
 
@@ -143,7 +195,10 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           closeQueue: queueResult.close,
           closeStreamer: streamerResult.close,
         };
-      })();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
     }
     return initPromise;
   }

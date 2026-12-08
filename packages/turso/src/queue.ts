@@ -23,7 +23,11 @@ import {
   type ValidQueueName,
 } from '@workflow/world';
 import { z } from 'zod';
-import type { QueueAuth } from './queue-auth.js';
+import {
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuth,
+} from './queue-auth.js';
 import {
   attemptOf,
   classifyMessage,
@@ -197,11 +201,13 @@ export function createQueue(config: QueueConfig): {
     leaseIntervals.add(renewLease);
 
     let result: HandlerResult;
+    let authRefused = false;
     try {
       const response = await fetch(
         `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
         {
           method: 'POST',
+          redirect: 'error',
           headers: {
             'content-type': 'application/json',
             'x-vqs-queue-name': queueName,
@@ -213,7 +219,7 @@ export function createQueue(config: QueueConfig): {
           body: payload,
         }
       );
-      await config.auth?.onResponse(response);
+      authRefused = (await config.auth?.onResponse(response)) ?? false;
 
       if (response.ok) {
         result = { ok: true };
@@ -276,7 +282,11 @@ export function createQueue(config: QueueConfig): {
     }
 
     const nextFailures = failures + 1;
-    const backoff = failureBackoffMs(cls, nextFailures, MAX_RETRIES);
+    const backoff = authRefused
+      ? nextFailures >= QUEUE_AUTH_MAX_REFUSAL_RETRIES
+        ? 'give-up'
+        : QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
+      : failureBackoffMs(cls, nextFailures, MAX_RETRIES);
 
     if (backoff === 'give-up') {
       await client.execute({

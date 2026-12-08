@@ -13,7 +13,13 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { QUEUE_AUTH_HEADER, verifyQueueAuthKey } from '@workflow/utils';
+import {
+  getQueueAuthKey,
+  QUEUE_AUTH_HEADER,
+  QUEUE_AUTH_REFUSED_CODE,
+  QUEUE_AUTH_REFUSED_HEADER,
+  verifyQueueAuthKey,
+} from '@workflow/utils';
 import type { World } from '@workflow/world';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -63,16 +69,27 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
     }
 
     /** The app's flow route, as far as the key check goes. */
-    async function startReceiver(): Promise<{ baseUrl: string; deliveries: Delivery[] }> {
+    async function startReceiver(
+      options: { refuseUnauthorized?: boolean } = {}
+    ): Promise<{ baseUrl: string; deliveries: Delivery[] }> {
       const deliveries: Delivery[] = [];
       const server: Server = createServer(async (req, res) => {
         const key = req.headers[QUEUE_AUTH_HEADER];
+        const accepted = await verifyQueueAuthKey(typeof key === 'string' ? key : undefined);
         deliveries.push({
           queueName: String(req.headers['x-vqs-queue-name']),
-          accepted: await verifyQueueAuthKey(typeof key === 'string' ? key : undefined),
+          accepted,
         });
         req.resume();
-        // Always 200, so no message is left behind for a later test's queue.
+        if (!accepted && options.refuseUnauthorized) {
+          res
+            .writeHead(401, {
+              'content-type': 'application/json',
+              [QUEUE_AUTH_REFUSED_HEADER]: '1',
+            })
+            .end(JSON.stringify({ error: 'Unauthorized queue delivery', code: QUEUE_AUTH_REFUSED_CODE }));
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
       });
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -130,6 +147,8 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
         });
         // The app has not touched the backend when the first delivery arrives.
         await createApp();
+        // Cold source must fail closed and never fall back to getQueueAuthKey().
+        expect(await verifyQueueAuthKey(getQueueAuthKey())).toBe(false);
         const { baseUrl, deliveries } = await startReceiver();
         const names = [queueName('a'), queueName('b')];
         for (const name of names) startWorker(baseUrl, name);
@@ -138,6 +157,7 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
           expect(await firstDelivery(deliveries, name)).toEqual({ queueName: name, accepted: true });
         }
         expect(await verifyQueueAuthKey('A'.repeat(43))).toBe(false);
+        expect(await verifyQueueAuthKey(getQueueAuthKey())).toBe(false);
         expect(await verifyQueueAuthKey(undefined)).toBe(false);
       },
       60_000
@@ -145,7 +165,7 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
 
     it('the app accepts a worker holding its secret and refuses one holding another', async () => {
       await createApp({ queueAuthSecret: SECRET });
-      const { baseUrl, deliveries } = await startReceiver();
+      const { baseUrl, deliveries } = await startReceiver({ refuseUnauthorized: true });
       const same = queueName('same');
       const other = queueName('other');
       // One at a time: workers on one backend deliver each other's messages.
@@ -161,8 +181,49 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
       expect(await firstDelivery(deliveries, other)).toEqual({ queueName: other, accepted: false });
     }, 60_000);
 
-    it('refuses a secret shorter than 32 characters', async () => {
+    it('does not forward the queue auth header across HTTP redirects', async () => {
+      let forwarded = 0;
+      const target = createServer((req, res) => {
+        forwarded++;
+        req.resume();
+        res.writeHead(200).end('{}');
+      });
+      await new Promise<void>((resolve) => target.listen(0, '127.0.0.1', resolve));
+      cleanups.push(() => new Promise((resolve) => target.close(resolve)));
+      const targetUrl = `http://127.0.0.1:${(target.address() as AddressInfo).port}/leak`;
+
+      let hits = 0;
+      const redirector = createServer((req, res) => {
+        hits++;
+        req.resume();
+        res.writeHead(302, { location: targetUrl }).end();
+      });
+      await new Promise<void>((resolve) => redirector.listen(0, '127.0.0.1', resolve));
+      cleanups.push(() => new Promise((resolve) => redirector.close(resolve)));
+      const baseUrl = `http://127.0.0.1:${(redirector.address() as AddressInfo).port}`;
+
+      startWorker(baseUrl, queueName('redir'), { WORKFLOW_QUEUE_AUTH_SECRET: SECRET });
+      const deadline = Date.now() + 15_000;
+      while (hits === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(hits).toBeGreaterThan(0);
+      await new Promise((r) => setTimeout(r, 250));
+      expect(forwarded).toBe(0);
+    }, 30_000);
+
+    it('refuses short, empty, or whitespace-only secrets', async () => {
       await expect(createApp({ queueAuthSecret: 'too-short' })).rejects.toThrow(/at least 32/);
+      await expect(createApp({ queueAuthSecret: '' })).rejects.toThrow(/at least 32/);
+      await expect(createApp({ queueAuthSecret: ' '.repeat(32) })).rejects.toThrow(/at least 32/);
+
+      const previous = process.env.WORKFLOW_QUEUE_AUTH_SECRET;
+      process.env.WORKFLOW_QUEUE_AUTH_SECRET = '';
+      cleanups.push(() => {
+        if (previous === undefined) delete process.env.WORKFLOW_QUEUE_AUTH_SECRET;
+        else process.env.WORKFLOW_QUEUE_AUTH_SECRET = previous;
+      });
+      await expect(createApp()).rejects.toThrow(/at least 32/);
     });
   });
 }
