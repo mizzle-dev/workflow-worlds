@@ -133,7 +133,6 @@ type StepDocument = Step & Document;
  */
 type HookDocument = Hook & Document & { releaseAt?: Date; receiveWrites?: number };
 type WaitDocument = Wait & Document;
-/** A start Hook candidate's decision; the TTL monitor drops it once nothing reads it. */
 type StartHookDecisionDocument = StartHookDecision & Document & { runId: string; expireAt: Date };
 type RunCreatedRequest = Extract<AnyEventRequest, { eventType: 'run_created' }>;
 interface EventDocument extends Document {
@@ -841,7 +840,6 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
 
-  /** The run a `run_created` creates and its event at slot 1, carrying the start Hook echo when admitted. */
   function newRun(
     runId: string,
     data: RunCreatedRequest,
@@ -888,13 +886,6 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     | { kind: 'reject'; error: Error }
     | { kind: 'accept'; run: WorkflowRun; event: Event };
 
-  /**
-   * Admits a `start({ experimental_hook })` candidate in one transaction that
-   * writes its decision and, when accepted, its run, its start Hook and
-   * `run_created`. Two copies of one candidate collide on the decision's
-   * unique runId, two candidates for one token on the hooks' unique token.
-   * Returns the candidate's run and its `run_created`.
-   */
   async function admitStartHook(
     runId: string,
     path: 'run_created' | 'run_started',
@@ -966,7 +957,6 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
           return { kind: 'accept', run: created.run, event: toEvent(created.eventDoc) };
         });
       } catch (error) {
-        // Another writer took the decision, the run or the token first: decide again.
         if (isMongoDuplicateKeyError(error)) continue;
         throw error;
       }
@@ -1393,9 +1383,6 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
           encryptionPublicKey: startData.encryptionPublicKey,
         };
         if (startData.startHook) {
-          // A start Hook candidate's admission commits its run and run_created
-          // on their own, since its decision is final; the start is the ordinary
-          // one below.
           await createRunEvent(
             runId,
             {

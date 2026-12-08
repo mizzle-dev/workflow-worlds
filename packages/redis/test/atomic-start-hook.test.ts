@@ -19,7 +19,6 @@ afterAll(async () => {
   await secondClient?.quit();
 });
 
-/** A storage on its own connection, as the queued copy of a start would have. */
 async function createSecondStorage() {
   secondClient = new Redis(process.env.WORKFLOW_REDIS_URI!, { maxRetriesPerRequest: null });
   secondClient.on('error', () => {});

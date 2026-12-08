@@ -28,7 +28,6 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const migrationsFolder = join(__dirname, '..', 'src', 'drizzle', 'migrations');
 const generateUlid = monotonicFactory();
 
-/** A copy of the migrations folder in `dir` that ends after `count` migrations. */
 function migrationsUpTo(dir: string, count: number): string {
   const folder = join(dir, 'earlier-migrations');
   mkdirSync(join(folder, 'meta'), { recursive: true });

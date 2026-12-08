@@ -115,7 +115,6 @@ interface Store {
   seqInBand: Map<string, number>;
   hooks: Map<string, StoredHook>;
   hookIdsByToken: Map<string, string>;
-  /** Each `start({ experimental_hook })` candidate's decision, by run id. */
   startHookDecisions: Map<string, StartHookDecision>;
   waits: Map<string, Wait>;
   /** Each rate limit key's `tat` in microseconds: its next free slot. */
@@ -605,12 +604,7 @@ export function createStorage(options: StorageOptions = {}): Storage {
 
   type RunInput = Parameters<typeof createRun>[1] & { startHook?: StartHook };
 
-  /**
-   * Admits a `start({ experimental_hook })` candidate on either creating write.
-   * Synchronous, so the read, the decision and the writes are one critical
-   * section. Returns the candidate's run, its `run_created`, and whether this
-   * attempt appended that event.
-   */
+  /** Synchronous, so the read, the decision and the writes are one critical section. */
   function admitStartHook(
     runId: string,
     path: 'run_created' | 'run_started',

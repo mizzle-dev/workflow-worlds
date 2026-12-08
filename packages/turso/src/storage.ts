@@ -126,10 +126,8 @@ const HOLDS_TOKEN_SQL = '(release_at IS NULL OR release_at > ?)';
 /** A token's holder as read, with the `release_at` the takeover write checks again. */
 type StoredTokenHolder = TokenHolder & { releaseAt: string | null };
 
-/** How many expired start Hook decisions one admission write deletes. */
 const DECISION_GC_BATCH = 100;
 
-/** What a creating write stores on the run and in its `run_created` event. */
 type RunInput = Omit<
   Extract<AnyEventRequest, { eventType: 'run_created' }>['eventData'],
   'dynamicWorkflowCode' | 'dynamicWorkflowCodeRef'
@@ -342,20 +340,16 @@ function isRateTatMoved(error: unknown): boolean {
   return String((error as { message?: unknown })?.message ?? '').includes('rate_tat_moved');
 }
 
-/**
- * Inserts a pending run. `orIgnore` leaves an existing run as it is;
- * `changed` inserts only when the statement before it in the batch wrote.
- */
 function insertRunStatement(
   runId: string,
   input: RunInput,
   specVersion: number,
   nowStr: string,
-  opts: { orIgnore?: boolean; changed?: boolean; startHook?: StartHookEcho } = {}
+  opts: { orIgnore?: boolean; onlyIfPreviousWrote?: boolean; startHook?: StartHookEcho } = {}
 ): InStatement {
   return {
     sql: `INSERT ${opts.orIgnore ? 'OR IGNORE ' : ''}INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, start_hook, spec_version, created_at, updated_at)
-          SELECT ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ? ${opts.changed ? 'WHERE changes() > 0' : ''}
+          SELECT ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ? ${opts.onlyIfPreviousWrote ? 'WHERE changes() > 0' : ''}
           RETURNING *`,
     args: [
       runId,
@@ -698,11 +692,8 @@ export function createStorage(config: StorageConfig): Storage {
   }
 
   /**
-   * Admits a `start({ experimental_hook })` candidate on either creating
-   * write, and returns its run and `run_created`. Each attempt reads, decides,
-   * then commits the verdict in one write batch whose first insert re-checks
-   * every premise read; libSQL runs the batch as `BEGIN IMMEDIATE`, so no other
-   * writer on the file can move a premise between that check and the commit.
+   * libSQL runs a write batch as `BEGIN IMMEDIATE`, so no other writer on the
+   * file can move a premise between the decision insert's re-check and the commit.
    */
   async function admitStartHook(
     runId: string,
@@ -782,7 +773,6 @@ export function createStorage(config: StorageConfig): Storage {
           if (recordedRefusal.rows.length > 0) throw verdict.error;
         } else {
           const results = await writeBatch([
-            // A retained hook whose release time has passed still has its row.
             {
               sql: 'DELETE FROM workflow_hooks WHERE token = ? AND release_at <= ?',
               args: [token, atStr],
@@ -795,7 +785,7 @@ export function createStorage(config: StorageConfig): Storage {
               args: [runId, token, expiresAt, runId, runId, token],
             },
             insertRunStatement(runId, runInput, specVersion, atStr, {
-              changed: true,
+              onlyIfPreviousWrote: true,
               startHook: verdict.echo,
             }),
             {
@@ -1340,9 +1330,6 @@ export function createStorage(config: StorageConfig): Storage {
               encryptionPublicKey: startData.encryptionPublicKey,
             };
             if (startData.startHook) {
-              // A start Hook candidate's admission commits its run and run_created
-              // on their own, since its decision is final; the start is the ordinary
-              // one below.
               await admitStartHook(
                 runId,
                 'run_started',

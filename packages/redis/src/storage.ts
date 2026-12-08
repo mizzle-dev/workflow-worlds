@@ -219,7 +219,6 @@ export async function createStorage(options: {
     hookToken: (token: string) => `${prefix}:hooks:token:${token}`,
     hooksIdxRun: (runId: string) => `${prefix}:hooks:idx:run:${runId}`,
 
-    // A start Hook candidate's decision (JSON StartHookDecision), by run id
     startHookDecision: (runId: string) => `${prefix}:starthook:${runId}`,
 
     // Waits
@@ -407,7 +406,6 @@ export async function createStorage(options: {
     ];
   }
 
-  /** A fenced run's in-band count starts at the creation's, set with its run_created. */
   function inBandCountAtCreation(run: WorkflowRun): Op[] {
     if (!isFencedRunModel(runModel(run.specVersion))) return [];
     return [{ o: 'set', k: keys.eventsInBand(run.runId), v: String(IN_BAND_SEQ_AT_RUN_CREATION) }];
@@ -556,13 +554,6 @@ export async function createStorage(options: {
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
 
-  /**
-   * Admits a `start({ experimental_hook })` candidate on either creating
-   * write. Each attempt reads the decision, the run and the token holder,
-   * decides, and commits the verdict in one script whose guards re-check all
-   * three; a lost race decides again. Returns the candidate's run and its
-   * `run_created`.
-   */
   async function admitStartHook(
     path: 'run_created' | 'run_started',
     startHook: StartHook,
@@ -576,7 +567,7 @@ export async function createStorage(options: {
     const expireDecision: Op = {
       o: 'pexpireat',
       k: decisionKey,
-      at: startHookDecisionExpiresAt(runId),
+      atMs: startHookDecisionExpiresAt(runId),
     };
     for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
       const [recorded, runExists, holder] = await Promise.all([
@@ -1118,9 +1109,6 @@ export async function createStorage(options: {
           encryptionPublicKey: startData.encryptionPublicKey,
         };
         if (startData.startHook) {
-          // A start Hook candidate's admission commits its run and run_created
-          // on their own, since its decision is final; the start is the ordinary
-          // one below.
           await createRunEvent(
             runId,
             {

@@ -19,6 +19,7 @@ import {
 import { encode, decode } from 'cbor-x';
 import { sql } from 'drizzle-orm';
 import type { HookClaimedFrom } from '@workflow/world';
+import type { StartHookEcho } from '../start-hook.js';
 
 /**
  * Custom CBOR column type for Drizzle.
@@ -72,8 +73,7 @@ export const runs = sqliteTable(
     executionContext: Cbor<Record<string, unknown>>()('execution_context'),
     attributes: Cbor<Record<string, string>>()('attributes'),
     specVersion: integer('spec_version'),
-    // The start Hook echo (`{ token, hookId, tokenRetentionUntil? }`) of a run admitted with one.
-    startHook: Cbor<unknown>()('start_hook'),
+    startHook: Cbor<StartHookEcho>()('start_hook'),
 
     // Timestamps as TEXT (ISO strings) - SQLite doesn't have native timestamp
     startedAt: text('started_at'),
@@ -239,9 +239,6 @@ export const hooks = sqliteTable(
 // Start Hook Decisions
 // =============================================================================
 
-// The one decision per `start({ experimental_hook })` candidate run id, kept for
-// both outcomes so the direct and the queued copy of a candidate collide on the
-// primary key. Rows past `expires_at` are never read and are deleted in batches.
 export const startHookDecisions = sqliteTable(
   'workflow_start_hook_decisions',
   {

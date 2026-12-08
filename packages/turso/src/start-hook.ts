@@ -4,7 +4,7 @@
  * in `@workflow/world` for the contract.
  *
  * Every World in this repository keeps a byte-identical copy of this file
- * (`scripts/check-shared-copies.mjs` fails CI when they drift). The decision
+ * (`pnpm check:spec9` fails CI when they drift). The decision
  * is pure; each World reads the state, decides, then commits the verdict in
  * one atomic write that re-checks what it read. Every World records a
  * decision for both outcomes, keyed by the candidate's run id: the record is
@@ -159,7 +159,6 @@ export function startHookDecisionExpiresAt(runId: string): number {
   return candidateTime + START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1000;
 }
 
-/** A `hook_created` must never mint its run's start Hook id: that id belongs to the admission. */
 export function refuseStartHookCreate(runId: string, hookId: string): void {
   if (isStartHookId(runId, hookId)) {
     throw new WorkflowWorldError(
@@ -169,7 +168,6 @@ export function refuseStartHookCreate(runId: string, hookId: string): void {
   }
 }
 
-/** The longest start Hook retention a World admits: the env var's days, or 30. */
 export function hookRetentionLimitMs(envDays: string | undefined): number {
   const days = Number(envDays ?? 30);
   if (!Number.isFinite(days) || days <= 0) {

@@ -92,10 +92,6 @@ export async function createStorage() {
   return { storage };
 }
 
-/**
- * Storage on its own libSQL client for the extended database, so two storages
- * race across connections the way two processes would.
- */
 export async function createSecondStorage() {
   await getExtendedClient();
   const mod = await import(join(__dirname, '..', 'dist', 'storage.js'));
