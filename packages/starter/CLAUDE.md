@@ -28,7 +28,7 @@ Replace each file incrementally, testing after each:
 - Keep chunk ordering with `chnk_` ULIDs
 
 ## Test Suite
-`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` at spec 9 (with `inBandFence` enabled; `queueAuth` skips because the starter does not declare it) and `test/spec8.test.ts` runs it pinned to `WORKFLOW_SPEC_VERSION=8`. `test/in-band-fence.test.ts` runs `inBandFenceConformance` plus the spec 9 contract suites from `@workflow-worlds/testing`, and the remaining files in `test/` run the other contract suites including `slotIdentityTests`. Every test that is not skipped must pass.
+`test/spec.test.ts` runs `createTestSuite()` from `@workflow/world-testing` at spec 9 (with `inBandFence` enabled and `queueAuthMode: 'loopback'` declared, so 3 `queueAuth` tests run and 7 run only against world-local) and `test/spec8.test.ts` runs it pinned to `WORKFLOW_SPEC_VERSION=8`. `test/in-band-fence.test.ts` runs `inBandFenceConformance` plus the spec 9 contract suites from `@workflow-worlds/testing`, and the remaining files in `test/` run the other contract suites including `slotIdentityTests` and `queueAuthTests`. Every test that is not skipped must pass.
 
 ## Key Files
 

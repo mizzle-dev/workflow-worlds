@@ -24,6 +24,11 @@ import {
 } from '@workflow/world';
 import { z } from 'zod';
 import {
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuth,
+} from './queue-auth.js';
+import {
   attemptOf,
   classifyMessage,
   dedupeMode,
@@ -48,6 +53,9 @@ export interface QueueConfig {
    * Turso client instance.
    */
   client: Client;
+
+  /** Authenticates the deliveries this queue sends. */
+  auth?: QueueAuth;
 
   /**
    * Base URL for HTTP callbacks.
@@ -93,6 +101,35 @@ function getBaseUrl(configBaseUrl?: string): string {
   }
   const port = process.env.PORT ?? '3000';
   return `http://localhost:${port}`;
+}
+
+/**
+ * The queue auth key every process on this database shares: the first
+ * process to get here stores its candidate, and every one reads that back.
+ */
+export async function storeQueueAuthKey(client: Client, candidate: string): Promise<string> {
+  const upsertAndRead = () =>
+    client.batch(
+      [
+        {
+          sql: 'INSERT INTO workflow_queue_auth (id, key) VALUES (1, ?) ON CONFLICT (id) DO NOTHING',
+          args: [candidate],
+        },
+        'SELECT key FROM workflow_queue_auth WHERE id = 1',
+      ],
+      'write'
+    );
+  try {
+    const [, stored] = await upsertAndRead();
+    return stored.rows[0]?.key as string;
+  } catch (error) {
+    if (!/no such table/i.test(String(error))) throw error;
+    await client.execute(
+      'CREATE TABLE IF NOT EXISTS workflow_queue_auth (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL)'
+    );
+    const [, stored] = await upsertAndRead();
+    return stored.rows[0]?.key as string;
+  }
 }
 
 /**
@@ -154,7 +191,8 @@ export function createQueue(config: QueueConfig): {
     payload: string,
     failures: number,
     deliveryCount: number,
-    handoffs: number
+    handoffs: number,
+    authRefusals: number
   ): Promise<void> {
     const cls = classifyMessage(parseQueueMessage(payload));
     const attempt = attemptOf({ deliveryCount, handoffs });
@@ -174,21 +212,25 @@ export function createQueue(config: QueueConfig): {
     leaseIntervals.add(renewLease);
 
     let result: HandlerResult;
+    let authRefused = false;
     try {
       const response = await fetch(
         `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
         {
           method: 'POST',
+          redirect: 'error',
           headers: {
             'content-type': 'application/json',
             'x-vqs-queue-name': queueName,
             'x-vqs-message-id': messageId,
             'x-vqs-message-attempt': String(attempt),
             'x-vqs-message-delivery-count': String(deliveryCount),
+            ...(await config.auth?.headers()),
           },
           body: payload,
         }
       );
+      authRefused = (await config.auth?.onResponse(response)) ?? false;
 
       if (response.ok) {
         result = { ok: true };
@@ -222,7 +264,7 @@ export function createQueue(config: QueueConfig): {
     if (outcome.kind === 'ack') {
       await client.execute({
         sql: `UPDATE queue_messages
-              SET status = 'completed', lease_until = NULL, processed_at = ?
+              SET status = 'completed', lease_until = NULL, processed_at = ?, auth_refusals = 0
               WHERE message_id = ? AND delivery_count = ?`,
         args: [new Date().toISOString(), messageId, deliveryCount],
       });
@@ -232,7 +274,7 @@ export function createQueue(config: QueueConfig): {
     if (outcome.kind === 'handoff') {
       await client.execute({
         sql: `UPDATE queue_messages
-              SET status = 'pending', lease_until = NULL, not_before = ?, handoffs = handoffs + 1
+              SET status = 'pending', lease_until = NULL, not_before = ?, handoffs = handoffs + 1, auth_refusals = 0
               WHERE message_id = ? AND delivery_count = ?`,
         args: [new Date().toISOString(), messageId, deliveryCount],
       });
@@ -243,9 +285,35 @@ export function createQueue(config: QueueConfig): {
       const notBefore = new Date(Date.now() + outcome.delayMs).toISOString();
       await client.execute({
         sql: `UPDATE queue_messages
-              SET status = 'pending', lease_until = NULL, not_before = ?
+              SET status = 'pending', lease_until = NULL, not_before = ?, auth_refusals = 0
               WHERE message_id = ? AND delivery_count = ?`,
         args: [notBefore, messageId, deliveryCount],
+      });
+      return;
+    }
+
+    if (authRefused) {
+      const nextRefusals = authRefusals + 1;
+      if (nextRefusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+        await client.execute({
+          sql: `UPDATE queue_messages
+                SET status = 'failed', lease_until = NULL, processed_at = ?, auth_refusals = 0
+                WHERE message_id = ? AND delivery_count = ?`,
+          args: [new Date().toISOString(), messageId, deliveryCount],
+        });
+        debug('Max queue auth refusal retries reached for:', {
+          messageId,
+          queueName,
+          refusals: nextRefusals,
+        });
+        return;
+      }
+      const notBefore = new Date(Date.now() + QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS).toISOString();
+      await client.execute({
+        sql: `UPDATE queue_messages
+              SET status = 'pending', lease_until = NULL, not_before = ?, auth_refusals = ?
+              WHERE message_id = ? AND delivery_count = ?`,
+        args: [notBefore, nextRefusals, messageId, deliveryCount],
       });
       return;
     }
@@ -256,7 +324,7 @@ export function createQueue(config: QueueConfig): {
     if (backoff === 'give-up') {
       await client.execute({
         sql: `UPDATE queue_messages
-              SET status = 'failed', lease_until = NULL, processed_at = ?, attempt = ?
+              SET status = 'failed', lease_until = NULL, processed_at = ?, attempt = ?, auth_refusals = 0
               WHERE message_id = ? AND delivery_count = ?`,
         args: [new Date().toISOString(), nextFailures, messageId, deliveryCount],
       });
@@ -267,7 +335,7 @@ export function createQueue(config: QueueConfig): {
     const notBefore = new Date(Date.now() + backoff).toISOString();
     await client.execute({
       sql: `UPDATE queue_messages
-            SET status = 'pending', lease_until = NULL, not_before = ?, attempt = ?
+            SET status = 'pending', lease_until = NULL, not_before = ?, attempt = ?, auth_refusals = 0
             WHERE message_id = ? AND delivery_count = ?`,
       args: [notBefore, nextFailures, messageId, deliveryCount],
     });
@@ -319,7 +387,7 @@ export function createQueue(config: QueueConfig): {
                 ORDER BY m.created_at ASC
                 LIMIT 1
               )
-              RETURNING message_id, queue_name, payload, attempt, delivery_count, handoffs`,
+              RETURNING message_id, queue_name, payload, attempt, delivery_count, handoffs, auth_refusals`,
         args: [leaseUntil, nowStr, nowStr, nowStr],
       });
 
@@ -331,10 +399,19 @@ export function createQueue(config: QueueConfig): {
         const failures = Number(row.attempt ?? 0);
         const deliveryCount = Number(row.delivery_count ?? 1);
         const handoffs = Number(row.handoffs ?? 0);
+        const authRefusals = Number(row.auth_refusals ?? 0);
 
         claimed = true;
         currentConcurrency += 1;
-        void processMessage(messageId, queueName, payload, failures, deliveryCount, handoffs)
+        void processMessage(
+          messageId,
+          queueName,
+          payload,
+          failures,
+          deliveryCount,
+          handoffs,
+          authRefusals
+        )
           .catch((err) => {
             debug('Error processing message:', err);
           })

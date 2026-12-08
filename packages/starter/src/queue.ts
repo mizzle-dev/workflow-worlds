@@ -18,6 +18,12 @@ import {
 import { monotonicFactory } from 'ulid';
 import { z } from 'zod';
 import {
+  createQueueAuth,
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuthConfig,
+} from './queue-auth.js';
+import {
   attemptOf,
   classifyMessage,
   dedupeMode,
@@ -34,7 +40,7 @@ const WORKFLOW_QUEUE_NAME = /^__(?:[a-z][a-z0-9]*_)?wkf_workflow_.+$/;
 
 const generateUlid = monotonicFactory();
 
-export interface QueueConfig {
+export interface QueueConfig extends QueueAuthConfig {
   /**
    * Base URL for HTTP callbacks.
    * Default: http://localhost:3000
@@ -66,6 +72,7 @@ interface BufferedMessage {
   deliveryCount: number;
   handoffs: number;
   failures: number;
+  authRefusals: number;
   liveKey?: string;
 }
 
@@ -78,6 +85,15 @@ export function createQueue(config: QueueConfig = {}): {
     baseUrl: config.baseUrl ?? 'default',
     concurrency: config.concurrency ?? 20,
   });
+
+  // Messages live in this process, so the key does too.
+  // TODO: Store the key where every process that sends deliveries reads it.
+  let storedKey: string | undefined;
+  const auth = createQueueAuth(
+    `starter:${generateUlid()}`,
+    config,
+    async (candidate) => (storedKey ??= candidate)
+  );
 
   // Spec <= 8 / unstamped keyed sends: 5 s TTL dedupe.
   const recentlyQueuedKeys = new Map<string, { messageId: MessageId; timestamp: number }>();
@@ -171,21 +187,26 @@ export function createQueue(config: QueueConfig = {}): {
     timers.add(timer);
   }
 
-  async function deliverOnce(msg: BufferedMessage): Promise<HandlerResult> {
+  async function deliverOnce(
+    msg: BufferedMessage
+  ): Promise<HandlerResult & { authRefused?: boolean }> {
     msg.deliveryCount += 1;
     const attempt = attemptOf(msg);
     try {
       const response = await fetch(`${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`, {
         method: 'POST',
+        redirect: 'error',
         headers: {
           'content-type': 'application/json',
           'x-vqs-queue-name': msg.queueName,
           'x-vqs-message-id': msg.messageId,
           'x-vqs-message-attempt': String(attempt),
           'x-vqs-message-delivery-count': String(msg.deliveryCount),
+          ...(await auth.headers()),
         },
         body: msg.serialized,
       });
+      const authRefused = await auth.onResponse(response);
 
       if (response.ok) {
         return { ok: true };
@@ -204,7 +225,7 @@ export function createQueue(config: QueueConfig = {}): {
         status: response.status,
         text,
       });
-      return { ok: false };
+      return { ok: false, authRefused };
     } catch (err) {
       debug('Network error:', err);
       return { ok: false };
@@ -226,20 +247,35 @@ export function createQueue(config: QueueConfig = {}): {
         const outcome = interpretHandlerResult(msg.cls, result);
 
         if (outcome.kind === 'ack') {
+          msg.authRefusals = 0;
           clearLiveKey(msg);
           break;
         }
 
         if (outcome.kind === 'handoff') {
+          msg.authRefusals = 0;
           msg.handoffs += 1;
           continue;
         }
 
         if (outcome.kind === 'redeliver') {
+          msg.authRefusals = 0;
           nextDelayMs = outcome.delayMs;
           break;
         }
 
+        if (result.authRefused) {
+          msg.authRefusals += 1;
+          if (msg.authRefusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            debug('Max queue auth refusal retries reached for:', msg.queueName);
+            clearLiveKey(msg);
+            break;
+          }
+          nextDelayMs = QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS;
+          break;
+        }
+
+        msg.authRefusals = 0;
         msg.failures += 1;
         const backoff = failureBackoffMs(msg.cls, msg.failures);
         if (backoff === 'give-up') {
@@ -264,6 +300,8 @@ export function createQueue(config: QueueConfig = {}): {
   }
 
   const queue: Queue = {
+    queueAuthMode: 'loopback',
+
     async getDeploymentId(): Promise<string> {
       return process.env.DEPLOYMENT_ID ?? 'dpl_starter';
     },
@@ -320,6 +358,7 @@ export function createQueue(config: QueueConfig = {}): {
         deliveryCount: 0,
         handoffs: 0,
         failures: 0,
+        authRefusals: 0,
         liveKey: mode === 'while-live' ? opts!.idempotencyKey : undefined,
       };
 
@@ -409,6 +448,7 @@ export function createQueue(config: QueueConfig = {}): {
   }
 
   async function close(): Promise<void> {
+    auth.close();
     isClosed = true;
     for (const timer of timers) {
       clearTimeout(timer);

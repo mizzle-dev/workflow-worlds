@@ -273,6 +273,7 @@ export const queueMessages = sqliteTable(
     maxAttempts: integer('max_attempts').default(3),
     deliveryCount: integer('delivery_count').notNull().default(0),
     handoffs: integer('handoffs').notNull().default(0),
+    authRefusals: integer('auth_refusals').notNull().default(0),
     gateRunId: text('gate_run_id'),
     leaseUntil: text('lease_until'),
     liveKey: text('live_key'),
@@ -289,6 +290,19 @@ export const queueMessages = sqliteTable(
         sql`${table.liveKey} IS NOT NULL AND ${table.status} IN ('pending', 'processing')`
       ),
   ]
+);
+
+// =============================================================================
+// Queue Auth
+// =============================================================================
+
+export const queueAuth = sqliteTable(
+  'workflow_queue_auth',
+  {
+    id: integer('id').primaryKey(),
+    key: text('key').notNull(),
+  },
+  (table) => [check('workflow_queue_auth_singleton', sql`${table.id} = 1`)]
 );
 
 // =============================================================================

@@ -10,6 +10,7 @@
 import {
   DelayedError,
   Queue,
+  UnrecoverableError,
   Worker,
   Job,
   type ConnectionOptions,
@@ -27,6 +28,12 @@ import {
   type QueuePrefix,
   type ValidQueueName,
 } from '@workflow/world';
+import {
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuth,
+  type QueueAuthConfig,
+} from './queue-auth.js';
 import {
   attemptOf,
   classifyMessage,
@@ -90,6 +97,24 @@ end
 return 0
 `;
 
+/** Clear a per-job key only when this delivery still holds the job lock. */
+export const DEL_KEY_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[2])
+end
+return 0
+`;
+
+/** Increment the auth-refusal counter only while this delivery holds the BullMQ job lock. */
+export const INCR_AUTH_REFUSAL_IF_LOCK_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  local n = redis.call('INCR', KEYS[2])
+  redis.call('EXPIRE', KEYS[2], ARGV[2])
+  return n
+end
+return -1
+`;
+
 /**
  * A job carries its message pre-encoded: BullMQ stores job data as plain
  * JSON, which would turn a step dispatch's `Uint8Array` input into an object
@@ -103,7 +128,7 @@ interface JobData {
 /**
  * Configuration for the queue.
  */
-export interface QueueConfig {
+export interface QueueConfig extends QueueAuthConfig {
   /**
    * Key prefix for Redis keys.
    * Default: 'workflow'
@@ -142,6 +167,36 @@ export interface QueueConfig {
   httpTimeoutMs?: number;
 }
 
+const STORE_QUEUE_AUTH_KEY_SCRIPT = `
+redis.call('SET', KEYS[1], ARGV[1], 'NX')
+return redis.call('GET', KEYS[1])
+`;
+
+/**
+ * The queue auth key every process on this Redis shares: the first process
+ * to get here stores its candidate, and every one reads that back atomically.
+ */
+export async function storeQueueAuthKey(
+  redis: Redis,
+  keyPrefix: string,
+  candidate: string
+): Promise<string> {
+  try {
+    return (await redis.eval(
+      STORE_QUEUE_AUTH_KEY_SCRIPT,
+      1,
+      `${keyPrefix}:queue-auth-key`,
+      candidate
+    )) as string;
+  } catch (error) {
+    // A non-string Redis value at the key slot is malformed storage, not a transient outage.
+    if (/WRONGTYPE/i.test(String(error))) {
+      return '';
+    }
+    throw error;
+  }
+}
+
 /**
  * Gets the base URL for HTTP callbacks.
  */
@@ -163,12 +218,13 @@ export async function createQueue(options: {
   redisUrl: string;
   redis?: Redis;
   config?: QueueConfig;
+  auth?: QueueAuth;
 }): Promise<{
   queue: WorkflowQueue;
   start: () => Promise<void>;
   close: () => Promise<void>;
 }> {
-  const { redisUrl, config = {} } = options;
+  const { redisUrl, config = {}, auth } = options;
   const prefix = config.keyPrefix ?? 'workflow';
   const bullPrefix = config.keyPrefix;
   const concurrency = config.concurrency ?? 20;
@@ -178,6 +234,7 @@ export async function createQueue(options: {
 
   const deliveryCountKey = (jobId: string) => `${prefix}:q:dc:${jobId}`;
   const handoffCountKey = (jobId: string) => `${prefix}:q:ho:${jobId}`;
+  const authRefusalCountKey = (jobId: string) => `${prefix}:q:ar:${jobId}`;
   /** Current delivery owner for a message; used so a stale ack cannot wipe counts. */
   const ownerKey = (jobId: string) => `${prefix}:q:own:${jobId}`;
   const gateKey = (runId: string) => `${prefix}:q:gate:${runId}`;
@@ -261,7 +318,10 @@ export async function createQueue(options: {
 
       const dcKey = deliveryCountKey(jobId);
       const hoKey = handoffCountKey(jobId);
+      const arKey = authRefusalCountKey(jobId);
       const ownKey = ownerKey(jobId);
+      const lockKey = token ? workflowQueue.toKey(`${jobId}:lock`) : ownKey;
+      const lockOwner = token ?? deliveryToken;
 
       try {
         // Claim ownership before counting so a later delivery can supersede us.
@@ -276,21 +336,25 @@ export async function createQueue(options: {
         const baseUrl = getBaseUrl(config.baseUrl);
         const url = `${baseUrl}${WORKFLOW_FLOW_ROUTE}`;
         let handlerResult: HandlerResult;
+        let authRefused = false;
         let failureDetail = '';
 
         try {
           const response = await fetch(url, {
             method: 'POST',
+            redirect: 'error',
             headers: {
               'content-type': 'application/json',
               'x-vqs-queue-name': job.name,
               'x-vqs-message-id': jobId,
               'x-vqs-message-attempt': String(attempt),
               'x-vqs-message-delivery-count': String(deliveryCount),
+              ...(await auth?.headers()),
             },
             body: job.data.payload,
             signal: AbortSignal.timeout(httpTimeoutMs),
           });
+          authRefused = (await auth?.onResponse(response)) ?? false;
 
           if (response.ok) {
             handlerResult = { ok: true };
@@ -325,10 +389,13 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
+          // Clear any prior auth refusals on BullMQ's own client so lockKey matches.
+          const queueClient = await workflowQueue.client;
+          await queueClient.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
           // BullMQ must accept the delay before we count a handoff. Incrementing
           // first let a lost lock bump handoffs even though moveToDelayed then
           // threw, so the next delivery kept the same attempt. Owner-gate the
-          // incr so a successor that already claimed the message is untouched.
+          // writes so a successor that already claimed the message is untouched.
           await job.moveToDelayed(Date.now(), token);
           await client.eval(
             INCR_HANDOFF_IF_OWNER_SCRIPT,
@@ -343,11 +410,45 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'redeliver') {
-          await releaseGate();
+          const queueClient = await workflowQueue.client;
+          await queueClient.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
           await job.moveToDelayed(Date.now() + outcome.delayMs, token);
+          await releaseGate();
           throw new DelayedError();
         }
 
+        if (authRefused) {
+          // Record the refusal on BullMQ's own client while holding its job lock,
+          // before delaying, so a caller-supplied client with a different DB or
+          // ioredis keyPrefix cannot miss the lock and a crash after moveToDelayed
+          // cannot lose the count.
+          const queueClient = await workflowQueue.client;
+          const refusals = Number(
+            await queueClient.eval(
+              INCR_AUTH_REFUSAL_IF_LOCK_OWNER_SCRIPT,
+              2,
+              lockKey,
+              arKey,
+              lockOwner,
+              String(COUNT_TTL_SECONDS)
+            )
+          );
+          if (refusals < 0) {
+            // Lost BullMQ's lock: throw rather than return (returning would mark the job completed).
+            throw new Error(failureDetail || `Job ${jobId} lost lock during auth refusal`);
+          }
+          if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            throw new UnrecoverableError(
+              failureDetail || `Job ${jobId} delivery refused as unauthenticated`
+            );
+          }
+          await job.moveToDelayed(Date.now() + QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS, token);
+          await releaseGate();
+          throw new DelayedError();
+        }
+
+        const queueClient = await workflowQueue.client;
+        await queueClient.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
         throw new Error(failureDetail || `Job ${jobId} delivery failed`);
       } catch (err) {
         if (!(err instanceof DelayedError)) {
@@ -515,11 +616,14 @@ export async function createQueue(options: {
     });
 
     const clearJobCounts = (jobId: string) => {
-      void getRedisClient()
-        .then((client) =>
+      void Promise.all([
+        getRedisClient().then((client) =>
           client.del(deliveryCountKey(jobId), handoffCountKey(jobId), ownerKey(jobId))
-        )
-        .catch((err) => debug('Failed to clean up job counts:', err));
+        ),
+        workflowQueue.client.then((queueClient) =>
+          queueClient.del(authRefusalCountKey(jobId))
+        ),
+      ]).catch((err) => debug('Failed to clean up job counts:', err));
     };
 
     // Counts stay until BullMQ has accepted the terminal outcome. Clearing

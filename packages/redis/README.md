@@ -70,6 +70,10 @@ interface RedisWorldConfig {
 
   // Streamer settings
   streamMaxLen?: number;       // Max entries per stream (default: 10000)
+
+  // Shared secret that authenticates queue deliveries (32+ characters)
+  // Env: WORKFLOW_QUEUE_AUTH_SECRET
+  queueAuthSecret?: string;
 }
 ```
 
@@ -79,7 +83,30 @@ interface RedisWorldConfig {
 |----------|-------------|---------|
 | `WORKFLOW_REDIS_URI` | Redis connection string | `redis://localhost:6379` |
 | `WORKFLOW_SERVICE_URL` | Base URL for HTTP callbacks | `http://localhost:{PORT}` |
+| `WORKFLOW_QUEUE_AUTH_SECRET` | Shared secret that authenticates queue deliveries (see [Queue Authentication](#queue-authentication)) | Key stored in Redis |
 | `PORT` | HTTP callback port for queue workers | `3000` |
+
+## Queue Authentication
+
+This World declares `queueAuthMode: 'loopback'`. The app's flow route (`/.well-known/workflow/v1/flow`) answers 401 to any delivery that does not carry the app's queue key in the `x-workflow-auth` header. A request from outside the app cannot start a run, fail a running one, or re-trigger a step.
+
+Every process that sends or receives deliveries must use the same key. The World takes it from the first of these that is set:
+
+1. `queueAuthSecret` in the `createWorld()` config.
+2. The `WORKFLOW_QUEUE_AUTH_SECRET` environment variable.
+3. A random key stored in Redis, at `{keyPrefix}:queue-auth-key`. The first process to need it stores it, and every other process on the same Redis and key prefix reads it.
+
+The secret must contain at least 32 non-whitespace characters. To make one, run `openssl rand -base64 32`.
+
+**Workers in other processes or on other machines.** With the default, there is nothing to set: each process that connects to the same Redis with the same key prefix uses the same key. If you set `WORKFLOW_QUEUE_AUTH_SECRET`, set the same value on the app and on every worker. A worker with a different secret has its deliveries refused, and it marks each message failed after a short retry limit (3 attempts). Use HTTPS for `WORKFLOW_SERVICE_URL` / `baseUrl` when workers connect over a network; outgoing deliveries reject HTTP redirects so `x-workflow-auth` is never forwarded.
+
+**Rotating the key.** To rotate a stored key, delete it. Warm processes cache the stored key for at most 60 seconds before re-reading from storage, so an old key stops being accepted within 60 seconds (or immediately after restarting replicas). A sender holding the old key reloads on a refusal and retries. To rotate a secret, change it everywhere and restart.
+
+Anyone who can read `{keyPrefix}:queue-auth-key`—including a read-only Redis ACL user—can read the stored key and send authenticated queue deliveries. Use `WORKFLOW_QUEUE_AUTH_SECRET` if you want to keep the key out of Redis.
+
+Queue authentication in `@workflow/utils` is process-wide: the flow route accepts any key source registered in the same process, so keep one queue trust domain per process.
+
+To turn the check off on a trusted network, set `WORKFLOW_QUEUE_AUTH=off` on the app. The runtime refuses this setting while dynamic workflows are enabled.
 
 ## Architecture
 
@@ -137,6 +164,8 @@ Uses Redis Streams for ordered, persistent chunk delivery:
 {prefix}:stream:{name}:closed      # String - stream closed flag
 {prefix}:stream:channel:{name}     # Pub/Sub channel
 {prefix}:stream:runs:{runId}       # Set - stream names for a run
+
+{prefix}:queue-auth-key            # String - stored queue auth key
 ```
 
 ## Upgrade Notes (0.3.0, Workflow 5)

@@ -9,7 +9,8 @@ import { globalSingleton } from '@workflow/utils';
 import { mintedSpecVersion, type Storage, type World } from '@workflow/world';
 import { Redis } from 'ioredis';
 import type { Redis as RedisClient } from 'ioredis';
-import { createQueue, type QueueConfig } from './queue.js';
+import { createQueue, storeQueueAuthKey, type QueueConfig } from './queue.js';
+import { createQueueAuth } from './queue-auth.js';
 import { createStorage, type RedisStorageConfig } from './storage.js';
 import { createStreamer, type StreamerConfig } from './streamer.js';
 import { debug } from './utils.js';
@@ -19,6 +20,55 @@ import { debug } from './utils.js';
 const { clients: clientCache } = globalSingleton('@workflow-worlds/redis//connections', 1, () => ({
   clients: new Map<string, RedisClient>(),
 }));
+
+const clientIds = globalSingleton('@workflow-worlds/redis//clientIds', 1, () => ({
+  map: new WeakMap<RedisClient, number>(),
+  next: 1,
+}));
+
+function getClientInstanceId(client: RedisClient): number {
+  let id = clientIds.map.get(client);
+  if (id === undefined) {
+    id = clientIds.next++;
+    clientIds.map.set(client, id);
+  }
+  return id;
+}
+
+async function waitForRedisReady(client: RedisClient, timeoutMs: number): Promise<void> {
+  if (client.status === 'ready') return;
+  if (typeof client.once !== 'function') {
+    throw new Error('Redis client is not ready');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      client.removeListener?.('ready', onReady);
+      client.removeListener?.('error', onError);
+      client.removeListener?.('end', onEnd);
+    };
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error('Redis connection closed before becoming ready'));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`Redis not ready after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    client.once('ready', onReady);
+    client.once('error', onError);
+    client.once('end', onEnd);
+  });
+}
 
 function getOrCreateClient(redisUrl: string): RedisClient {
   const existing = clientCache.get(redisUrl);
@@ -84,6 +134,21 @@ export function createWorld(config: RedisWorldConfig = {}): World {
     keyPrefix: config.keyPrefix ?? 'workflow',
   });
 
+  const keyPrefix = config.keyPrefix ?? 'workflow';
+
+  const storeId = config.client
+    ? JSON.stringify(['redis-client', getClientInstanceId(config.client), keyPrefix])
+    : JSON.stringify(['redis', redisUrl, keyPrefix]);
+
+  // Registered now, not on first use: this process's flow route checks
+  // deliveries before anything else touches Redis. Kept independent of
+  // ensureInitialized() so a transient outage on a forged request cannot poison
+  // World initialization or queue commands indefinitely.
+  const queueAuth = createQueueAuth(storeId, config, async (candidate) => {
+    await waitForRedisReady(client, 2_000);
+    return storeQueueAuthKey(client, keyPrefix, candidate);
+  });
+
   // Track initialization
   let initPromise: Promise<{
     storage: Awaited<ReturnType<typeof createStorage>>['storage'];
@@ -108,19 +173,43 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           });
         }
 
-        const [streamerResult, queueResult] = await Promise.all([
+        const [streamerSettled, queueSettled] = await Promise.allSettled([
           createStreamer({ redis: client, config }),
           createQueue({
             redisUrl,
             redis: client,
             config,
+            auth: queueAuth,
           }),
         ]);
-        const storageResult = await createStorage({
-          redis: client,
-          config,
-          purgeRunStreams: streamerResult.purgeRunStreams,
-        });
+        if (streamerSettled.status === 'rejected' || queueSettled.status === 'rejected') {
+          if (streamerSettled.status === 'fulfilled') {
+            await streamerSettled.value.close().catch(() => {});
+          }
+          if (queueSettled.status === 'fulfilled') {
+            await queueSettled.value.close().catch(() => {});
+          }
+          if (streamerSettled.status === 'rejected') {
+            throw streamerSettled.reason;
+          }
+          throw (queueSettled as PromiseRejectedResult).reason;
+        }
+        const streamerResult = streamerSettled.value;
+        const queueResult = queueSettled.value;
+        let storageResult: Awaited<ReturnType<typeof createStorage>>;
+        try {
+          storageResult = await createStorage({
+            redis: client,
+            config,
+            purgeRunStreams: streamerResult.purgeRunStreams,
+          });
+        } catch (error) {
+          await Promise.all([
+            streamerResult.close().catch(() => {}),
+            queueResult.close().catch(() => {}),
+          ]);
+          throw error;
+        }
 
         debug('Initialization complete');
 
@@ -132,7 +221,10 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           closeQueue: queueResult.close,
           closeStreamer: streamerResult.close,
         };
-      })();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
     }
     return initPromise;
   }
@@ -191,6 +283,8 @@ export function createWorld(config: RedisWorldConfig = {}): World {
     // =========================================================================
     // QUEUE
     // =========================================================================
+    queueAuthMode: 'loopback',
+
     async getDeploymentId() {
       const { queue } = await ensureInitialized();
       return queue.getDeploymentId();
@@ -243,6 +337,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
      * shared process-wide and stays open for other World instances.
      */
     async close(): Promise<void> {
+      queueAuth.close();
       if (!initPromise) return;
       const { closeQueue, closeStreamer } = await initPromise;
       await Promise.all([closeQueue(), closeStreamer()]);

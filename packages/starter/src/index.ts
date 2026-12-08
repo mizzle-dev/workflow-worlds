@@ -45,7 +45,11 @@ export interface StarterWorldConfig extends QueueConfig, StreamerConfig {
  * - streamer.ts - Use real-time infrastructure (Redis Streams, etc.)
  */
 export function createWorld(config: StarterWorldConfig = {}): World {
-  debug('Creating world with config:', config);
+  debug('Creating world with config:', {
+    baseUrl: config.baseUrl,
+    concurrency: config.concurrency,
+    hasQueueAuthSecret: config.queueAuthSecret !== undefined,
+  });
 
   const { streams, purgeRunStreams } = createStreamer(config);
   const storage = createStorage({ purgeRunStreams });

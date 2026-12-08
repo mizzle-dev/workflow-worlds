@@ -54,9 +54,10 @@
     "zod": "^4.1.11"
   },
   "devDependencies": {
+    "@opentelemetry/api": "1.10.0",
     "@types/node": "^22.0.0",
-    "@workflow/world-testing": "5.1.7",
     "@workflow-worlds/testing": "workspace:*",
+    "@workflow/world-testing": "5.1.7",
     "drizzle-kit": "^0.31.0",
     "typescript": "^5.7.0",
     "vitest": "^3.0.0"

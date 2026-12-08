@@ -19,20 +19,22 @@
  * - WORKFLOW_TURSO_AUTH_TOKEN: Auth token for remote Turso databases
  * - WORKFLOW_SERVICE_URL: Base URL for queue callbacks
  * - WORKFLOW_CONCURRENCY: Queue concurrency (default: 20)
+ * - WORKFLOW_QUEUE_AUTH_SECRET: Shared secret that authenticates queue deliveries
  * - PORT: HTTP server port (fallback for service URL)
  */
 
 import { createClient, type Client } from '@libsql/client';
 import { globalSingleton } from '@workflow/utils';
 import { mintedSpecVersion, type Storage, type World } from '@workflow/world';
-import { createQueue } from './queue.js';
+import { createQueue, storeQueueAuthKey } from './queue.js';
+import { createQueueAuth, type QueueAuthConfig } from './queue-auth.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
 
 /**
  * Configuration for the Turso World.
  */
-export interface TursoWorldConfig {
+export interface TursoWorldConfig extends QueueAuthConfig {
   /**
    * Database URL (libsql://... for remote, file:... for local).
    * Falls back to WORKFLOW_TURSO_DATABASE_URL or file:workflow.db
@@ -121,7 +123,10 @@ async function configureLocalSqlitePragmas(
   const init = (async () => {
     await client.execute('PRAGMA journal_mode = WAL');
     await client.execute('PRAGMA busy_timeout = 5000');
-  })();
+  })().catch((error) => {
+    connections.pragmaInit.delete(cacheKey);
+    throw error;
+  });
 
   connections.pragmaInit.set(cacheKey, init);
   await init;
@@ -161,6 +166,19 @@ export function createWorld(config: TursoWorldConfig = {}): World {
   // Get or create client
   const client = getOrCreateClient(databaseUrl, authToken);
 
+  // Registered now, not on first use: this process's flow route checks
+  // deliveries before anything else touches the database. Kept independent of
+  // ensureInitialized() so a transient outage on a forged request cannot poison
+  // World initialization.
+  const queueAuth = createQueueAuth(
+    JSON.stringify(['turso', databaseUrl]),
+    config,
+    async (candidate) => {
+      await configureLocalSqlitePragmas(clientCacheKey, client, databaseUrl);
+      return storeQueueAuthKey(client, candidate);
+    }
+  );
+
   // Lazy initialization promise
   let initPromise: Promise<{
     storage: ReturnType<typeof createStorage>;
@@ -182,6 +200,7 @@ export function createWorld(config: TursoWorldConfig = {}): World {
         const storage = createStorage({ client, purgeRunStreams: streamer.purgeRunStreams });
         const queueResult = createQueue({
           client,
+          auth: queueAuth,
           baseUrl: config.baseUrl,
           concurrency,
           idempotencyTtlMs: config.idempotencyTtlMs,
@@ -196,7 +215,10 @@ export function createWorld(config: TursoWorldConfig = {}): World {
           startQueue: queueResult.start,
           closeQueue: queueResult.close,
         };
-      })();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
     }
     return initPromise;
   }
@@ -254,6 +276,8 @@ export function createWorld(config: TursoWorldConfig = {}): World {
     // =========================================================================
     // QUEUE
     // =========================================================================
+    queueAuthMode: 'loopback',
+
     async getDeploymentId() {
       const { queue } = await ensureInitialized();
       return queue.getDeploymentId();
@@ -330,6 +354,7 @@ export function createWorld(config: TursoWorldConfig = {}): World {
      * and stays open for other World instances.
      */
     async close(): Promise<void> {
+      queueAuth.close();
       if (!initPromise) return;
       const { closeQueue } = await initPromise;
       await closeQueue();

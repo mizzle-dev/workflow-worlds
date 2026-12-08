@@ -22,6 +22,12 @@ import {
 import type { Collection, ChangeStream, MongoClient } from 'mongodb';
 import { z } from 'zod';
 import {
+  QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+  type QueueAuth,
+  type QueueAuthConfig,
+} from './queue-auth.js';
+import {
   attemptOf,
   classifyMessage,
   dedupeMode,
@@ -55,7 +61,7 @@ function payloadText(payload: unknown): string {
 /**
  * Configuration for the queue.
  */
-export interface QueueConfig {
+export interface QueueConfig extends QueueAuthConfig {
   /**
    * Base URL for HTTP callbacks.
    * If not provided, uses WORKFLOW_SERVICE_URL environment variable.
@@ -164,6 +170,7 @@ interface QueuedMessage {
   deliveryCount?: number;
   handoffs?: number;
   failures?: number;
+  authRefusals?: number;
   maxRetries: number;
   createdAt: Date;
   updatedAt: Date;
@@ -299,10 +306,42 @@ async function detectChangeStreamSupport(
 // Queue Implementation
 // =============================================================================
 
+const QUEUE_AUTH_KEY_ID = 'queue-auth-key';
+
+/**
+ * The queue auth key every process on this database shares: the first
+ * process to get here stores its candidate, and every one reads that back.
+ */
+export async function storeQueueAuthKey(
+  client: MongoClient,
+  databaseName: string,
+  candidate: string
+): Promise<string> {
+  const keys = client.db(databaseName).collection<{ _id: string; key: string }>('queue_auth');
+  try {
+    const doc = await keys.findOneAndUpdate(
+      { _id: QUEUE_AUTH_KEY_ID },
+      { $setOnInsert: { key: candidate } },
+      { upsert: true, returnDocument: 'after', maxTimeMS: 4_000 }
+    );
+    if (doc?.key) return doc.key;
+  } catch (error) {
+    const code = (error as { code?: number }).code;
+    // Concurrent first-writer upserts or implicit collection creation races.
+    if (code !== 11000 && code !== 48 && code !== 112) throw error;
+  }
+  return (
+    await keys.findOne(
+      { _id: QUEUE_AUTH_KEY_ID },
+      { readPreference: 'primary', maxTimeMS: 4_000 }
+    )
+  )?.key as string;
+}
+
 /**
  * Creates the Queue implementation using MongoDB.
  */
-export async function createQueue(config: QueueConfig = {}): Promise<{
+export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promise<{
   queue: Queue;
   client: MongoClient;
   start: () => Promise<void>;
@@ -564,7 +603,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
       },
       {
         $set: { status: 'completed', updatedAt: now },
-        $unset: { lockToken: '', lockedUntil: '' },
+        $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
       }
     );
     return result.modifiedCount > 0;
@@ -592,7 +631,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             lastError: { ...error, timestamp: now },
             updatedAt: now,
           },
-          $unset: { lockToken: '', lockedUntil: '' },
+          $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
         }
       );
     } else {
@@ -609,7 +648,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             updatedAt: now,
           },
           $inc: { attempt: 1 },
-          $unset: { lockToken: '', lockedUntil: '' },
+          $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
         }
       );
     }
@@ -632,6 +671,29 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         $set: {
           status: 'pending',
           scheduledFor,
+          updatedAt: now,
+        },
+        $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
+      }
+    );
+  }
+
+  async function rescheduleAuthRefusal(
+    messageId: MessageId,
+    lockToken: string,
+    delayMs: number,
+    authRefusals: number
+  ): Promise<void> {
+    const now = new Date();
+    const scheduledFor = new Date(now.getTime() + delayMs);
+
+    await messagesCollection.updateOne(
+      { messageId, lockToken, status: 'processing' },
+      {
+        $set: {
+          status: 'pending',
+          scheduledFor,
+          authRefusals,
           updatedAt: now,
         },
         $unset: { lockToken: '', lockedUntil: '' },
@@ -685,6 +747,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
         const attempt = attemptOf({ deliveryCount, handoffs });
 
         let handlerResult: HandlerResult;
+        let authRefused = false;
         let failureError: { message: string; status?: number } = { message: 'Handler failed' };
 
         try {
@@ -692,17 +755,20 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             `${getBaseUrl(config.baseUrl)}${WORKFLOW_FLOW_ROUTE}`,
             {
               method: 'POST',
+              redirect: 'error',
               headers: {
                 'content-type': 'application/json',
                 'x-vqs-queue-name': current.queueName,
                 'x-vqs-message-id': current.messageId,
                 'x-vqs-message-attempt': String(attempt),
                 'x-vqs-message-delivery-count': String(deliveryCount),
+                ...(await auth?.headers()),
               },
               body: rawBody,
               signal: abortController.signal,
             }
           );
+          authRefused = (await auth?.onResponse(response)) ?? false;
 
           if (response.ok) {
             handlerResult = { ok: true };
@@ -749,7 +815,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
               {
                 $inc: { handoffs: 1 },
                 $set: { status: 'pending', scheduledFor: now, updatedAt: now },
-                $unset: { lockToken: '', lockedUntil: '' },
+                $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
               }
             );
             return;
@@ -759,6 +825,7 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
             {
               $inc: { handoffs: 1 },
               $set: { lockedUntil: new Date(now.getTime() + lockDurationMs), updatedAt: now },
+              $unset: { authRefusals: '' },
             }
           );
           if (gateRunId !== undefined) {
@@ -769,6 +836,32 @@ export async function createQueue(config: QueueConfig = {}): Promise<{
 
         if (outcome.kind === 'redeliver') {
           await rescheduleMessage(current.messageId, lockToken, outcome.delayMs);
+          return;
+        }
+
+        if (authRefused) {
+          const refusals = (current.authRefusals ?? 0) + 1;
+          if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            await failMessage(
+              current.messageId,
+              lockToken,
+              failureError,
+              current.failures ?? 0,
+              'give-up'
+            );
+            debug('Max queue auth refusal retries reached for:', {
+              messageId: current.messageId,
+              queueName: current.queueName,
+              refusals,
+            });
+            return;
+          }
+          await rescheduleAuthRefusal(
+            current.messageId,
+            lockToken,
+            QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+            refusals
+          );
           return;
         }
 

@@ -7,7 +7,8 @@
 import { globalSingleton } from '@workflow/utils';
 import { mintedSpecVersion, type Storage, type Streamer, type World } from '@workflow/world';
 import { MongoClient } from 'mongodb';
-import { createQueue, type QueueConfig } from './queue.js';
+import { createQueue, storeQueueAuthKey, type QueueConfig } from './queue.js';
+import { createQueueAuth } from './queue-auth.js';
 import { createStorage, type MongoStorageConfig } from './storage.js';
 import { createStreamer, type StreamerConfig } from './streamer.js';
 import { debug } from './utils.js';
@@ -109,6 +110,19 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
   // Override config with resolved values
   const resolvedConfig = { ...config, useChangeStreams, inBandFence };
 
+  // Registered now, not on first use: this process's flow route checks
+  // deliveries before anything else touches the database. Kept independent of
+  // ensureInitialized() so a transient outage on a forged request cannot poison
+  // World initialization.
+  const queueAuth = createQueueAuth(
+    JSON.stringify(['mongodb', mongoUri, databaseName]),
+    config,
+    async (candidate) => {
+      await client.connect();
+      return storeQueueAuthKey(client, databaseName, candidate);
+    }
+  );
+
   // Track initialization
   let initPromise: Promise<{
     storage: Storage;
@@ -127,15 +141,22 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
         debug('Connected. Initializing components...');
 
         const streamerResult = await createStreamer({ ...resolvedConfig, client, databaseName });
-        const [storageResult, queueResult] = await Promise.all([
-          createStorage({
-            ...resolvedConfig,
-            client,
-            databaseName,
-            purgeRunStreams: streamerResult.purgeRunStreams,
-          }),
-          createQueue({ ...resolvedConfig, client, databaseName }),
-        ]);
+        let storageResult: Awaited<ReturnType<typeof createStorage>>;
+        let queueResult: Awaited<ReturnType<typeof createQueue>>;
+        try {
+          [storageResult, queueResult] = await Promise.all([
+            createStorage({
+              ...resolvedConfig,
+              client,
+              databaseName,
+              purgeRunStreams: streamerResult.purgeRunStreams,
+            }),
+            createQueue({ ...resolvedConfig, client, databaseName }, queueAuth),
+          ]);
+        } catch (error) {
+          await streamerResult.close().catch(() => {});
+          throw error;
+        }
 
         debug('Initialization complete');
 
@@ -146,7 +167,10 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
           startQueue: queueResult.start,
           closeQueue: queueResult.close,
         };
-      })();
+      })().catch((error) => {
+        initPromise = null;
+        throw error;
+      });
     }
     return initPromise;
   }
@@ -195,6 +219,8 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
     // =========================================================================
     // QUEUE
     // =========================================================================
+    queueAuthMode: 'loopback',
+
     async getDeploymentId() {
       const { queue } = await ensureInitialized();
       return queue.getDeploymentId();
@@ -247,6 +273,7 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
      * stays open for other World instances.
      */
     async close(): Promise<void> {
+      queueAuth.close();
       if (!initPromise) return;
       const { closeQueue } = await initPromise;
       await closeQueue();
