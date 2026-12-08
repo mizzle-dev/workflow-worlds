@@ -1304,9 +1304,8 @@ export function createStorage(config: StorageConfig): Storage {
       async () => {
         let runRow = await getRunRow(runId);
 
-        // Resilient start: a run_started for a run whose run_created never
-        // landed carries what it takes to create the run here. Create and
-        // start in one fenced batch so a 412 cannot leave run_created behind.
+        // Without a start Hook, create and start share one fenced batch so a 412
+        // cannot leave run_created behind. Start Hook admission is final on its own.
         if (data.eventType === 'run_started' && !runRow && data.eventData) {
           const startData = data.eventData;
           if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {

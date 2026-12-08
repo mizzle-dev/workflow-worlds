@@ -78,7 +78,7 @@ WORLD_ENV[starter]="WORKFLOW_TARGET_WORLD=@workflow-worlds/starter"
 WORLD_ENV[turso]="WORKFLOW_TARGET_WORLD=@workflow-worlds/turso
 WORKFLOW_TURSO_DATABASE_URL=file:$UPSTREAM_DIR/workbench/$APP_NAME/workflow.db"
 WORLD_ENV[mongodb]="WORKFLOW_TARGET_WORLD=@workflow-worlds/mongodb
-WORKFLOW_MONGODB_URI=mongodb://localhost:27017
+WORKFLOW_MONGODB_URI=mongodb://localhost:27017/?replicaSet=rs0&directConnection=true
 WORKFLOW_MONGODB_DATABASE_NAME=workflow"
 WORLD_ENV[redis]="WORKFLOW_TARGET_WORLD=@workflow-worlds/redis
 WORKFLOW_REDIS_URI=redis://localhost:6379"
@@ -164,24 +164,39 @@ trap cleanup EXIT
 start_mongodb() {
   if docker ps --filter "name=e2e-mongodb" --format '{{.Names}}' 2>/dev/null | grep -q "e2e-mongodb"; then
     log "MongoDB container already running"
-    return
+  else
+    # Clean up stopped container with same name
+    docker rm e2e-mongodb 2>/dev/null || true
+
+    log "Starting MongoDB replica set (mongo:7)..."
+    docker run -d --name e2e-mongodb -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
   fi
-
-  # Clean up stopped container with same name
-  docker rm e2e-mongodb 2>/dev/null || true
-
-  log "Starting MongoDB (mongo:7)..."
-  docker run -d --name e2e-mongodb -p 27017:27017 mongo:7
 
   log "Waiting for MongoDB to be ready..."
   for i in $(seq 1 30); do
     if docker exec e2e-mongodb mongosh --eval 'db.runCommand({ ping: 1 })' &>/dev/null; then
-      log_success "MongoDB is ready"
+      break
+    fi
+    sleep 2
+  done
+
+  docker exec e2e-mongodb mongosh --quiet --eval '
+    try {
+      rs.status();
+    } catch (error) {
+      if (error.code !== 94) throw error;
+      assert.commandWorked(rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "localhost:27017" }] }));
+    }
+  ' || { log_error "MongoDB must run with --replSet rs0; stop any old standalone e2e-mongodb container before rerunning"; exit 1; }
+
+  for i in $(seq 1 30); do
+    if docker exec e2e-mongodb mongosh --quiet --eval 'quit(db.hello().setName === "rs0" && db.hello().isWritablePrimary ? 0 : 1)' &>/dev/null; then
+      log_success "MongoDB replica set is ready"
       return
     fi
     sleep 2
   done
-  log_error "MongoDB failed to start within 60 seconds"
+  log_error "MongoDB replica set failed to elect a primary within 60 seconds"
   exit 1
 }
 
