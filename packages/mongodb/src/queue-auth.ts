@@ -90,8 +90,10 @@ interface KeyState {
   loadedAt: number;
   isFixed: boolean;
   loaders: Array<() => Promise<string>>;
-  /** Underlying backend read; stays set until that operation settles so timeouts cannot pile up reads. */
-  inFlight: Promise<string | undefined> | undefined;
+  /** Whether a backend read is currently active; prevents overlapping reads across timeouts. */
+  inFlight: boolean;
+  /** Active bounded waiters; entries remove themselves on timeout so stalled reads cannot leak memory. */
+  waiters: Set<(value: string | undefined) => void>;
   lastReloadAt: number;
 }
 
@@ -147,13 +149,15 @@ function isFresh(state: KeyState, now = monotonicNow()): boolean {
   return state.key !== undefined && (state.isFixed || now - state.loadedAt < KEY_TTL_MS);
 }
 
-function awaitBounded(
-  promise: Promise<string | undefined>,
-  ms: number,
-  state: KeyState
-): Promise<string | undefined> {
+function waitForInFlight(state: KeyState, ms: number): Promise<string | undefined> {
   return new Promise<string | undefined>((resolve) => {
+    const onSettle = (value: string | undefined) => {
+      clearTimeout(timer);
+      state.waiters.delete(onSettle);
+      resolve(value);
+    };
     const timer = setTimeout(() => {
+      state.waiters.delete(onSettle);
       debug(`Timed out waiting for queue auth key after ${ms}ms`);
       if (!isFresh(state)) {
         state.key = undefined;
@@ -164,39 +168,55 @@ function awaitBounded(
       }
     }, ms);
     timer.unref?.();
-    promise.then((value) => {
-      clearTimeout(timer);
-      resolve(value);
-    });
+    state.waiters.add(onSettle);
   });
 }
 
+function settleWaiters(state: KeyState, value: string | undefined): void {
+  const waiters = [...state.waiters];
+  state.waiters.clear();
+  for (const notify of waiters) {
+    notify(value);
+  }
+}
+
 function startReload(state: KeyState): Promise<string | undefined> {
-  state.inFlight ??= (async () => {
-    const loader = state.loaders[state.loaders.length - 1];
-    if (!loader) {
-      state.key = undefined;
-      state.loadedAt = Number.NEGATIVE_INFINITY;
-      return undefined;
-    }
-    try {
-      const key = await loader();
-      state.key = key;
-      state.loadedAt = state.isFixed ? Number.POSITIVE_INFINITY : monotonicNow();
-      return key;
-    } catch (error) {
-      debug('Could not load the queue auth key:', String(error));
-      if (error instanceof MalformedKeyError || !isFresh(state)) {
+  if (!state.inFlight) {
+    state.inFlight = true;
+    const startedAt = monotonicNow();
+    void (async () => {
+      const loader = state.loaders[state.loaders.length - 1];
+      if (!loader) {
         state.key = undefined;
         state.loadedAt = Number.NEGATIVE_INFINITY;
         return undefined;
       }
-      return state.key;
-    }
-  })().finally(() => {
-    state.inFlight = undefined;
-  });
-  return awaitBounded(state.inFlight, STORE_TIMEOUT_MS, state);
+      try {
+        const key = await loader();
+        if (!state.isFixed && monotonicNow() - startedAt >= KEY_TTL_MS) {
+          // A read that outlived the revocation window may contain a rotated key; discard it.
+          state.key = undefined;
+          state.loadedAt = Number.NEGATIVE_INFINITY;
+          return undefined;
+        }
+        state.key = key;
+        state.loadedAt = state.isFixed ? Number.POSITIVE_INFINITY : startedAt;
+        return key;
+      } catch (error) {
+        debug('Could not load the queue auth key:', String(error));
+        if (error instanceof MalformedKeyError || !isFresh(state)) {
+          state.key = undefined;
+          state.loadedAt = Number.NEGATIVE_INFINITY;
+          return undefined;
+        }
+        return state.key;
+      }
+    })().then((result) => {
+      state.inFlight = false;
+      settleWaiters(state, result);
+    });
+  }
+  return waitForInFlight(state, STORE_TIMEOUT_MS);
 }
 
 function reloadRateLimited(state: KeyState): Promise<string | undefined> {
@@ -204,7 +224,7 @@ function reloadRateLimited(state: KeyState): Promise<string | undefined> {
     return Promise.resolve(state.key);
   }
   if (state.inFlight) {
-    return awaitBounded(state.inFlight, STORE_TIMEOUT_MS, state);
+    return waitForInFlight(state, STORE_TIMEOUT_MS);
   }
   const now = monotonicNow();
   if (now - state.lastReloadAt < RELOAD_INTERVAL_MS) {
@@ -239,7 +259,8 @@ export function createQueueAuth(
       loadedAt: fixedKey === undefined ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY,
       isFixed: fixedKey !== undefined,
       loaders: [],
-      inFlight: undefined,
+      inFlight: false,
+      waiters: new Set(),
       lastReloadAt: Number.NEGATIVE_INFINITY,
     };
     byId.set(id, created);

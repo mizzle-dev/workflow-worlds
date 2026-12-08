@@ -216,6 +216,7 @@ export async function createQueue(options: {
 
   const deliveryCountKey = (jobId: string) => `${prefix}:q:dc:${jobId}`;
   const handoffCountKey = (jobId: string) => `${prefix}:q:ho:${jobId}`;
+  const authRefusalCountKey = (jobId: string) => `${prefix}:q:ar:${jobId}`;
   /** Current delivery owner for a message; used so a stale ack cannot wipe counts. */
   const ownerKey = (jobId: string) => `${prefix}:q:own:${jobId}`;
   const gateKey = (runId: string) => `${prefix}:q:gate:${runId}`;
@@ -244,7 +245,6 @@ export async function createQueue(options: {
   // Track workers for shutdown
   let workflowWorker: Worker<JobData> | null = null;
   let isStarted = false;
-  const authRefusalsByJob = new Map<string, number>();
 
   /**
    * Creates a worker processor function for the workflow queue.
@@ -300,6 +300,7 @@ export async function createQueue(options: {
 
       const dcKey = deliveryCountKey(jobId);
       const hoKey = handoffCountKey(jobId);
+      const arKey = authRefusalCountKey(jobId);
       const ownKey = ownerKey(jobId);
 
       try {
@@ -361,7 +362,6 @@ export async function createQueue(options: {
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
-          authRefusalsByJob.delete(jobId);
           // Do not clear delivery counts here. BullMQ only records completion
           // after this processor returns; clearing first let a crash before
           // that record redeliver with attempt 1. Cleanup runs on `completed`.
@@ -369,7 +369,7 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
-          authRefusalsByJob.delete(jobId);
+          await client.del(arKey);
           // BullMQ must accept the delay before we count a handoff. Incrementing
           // first let a lost lock bump handoffs even though moveToDelayed then
           // threw, so the next delivery kept the same attempt. Owner-gate the
@@ -388,27 +388,26 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'redeliver') {
-          authRefusalsByJob.delete(jobId);
+          await client.del(arKey);
           await releaseGate();
           await job.moveToDelayed(Date.now() + outcome.delayMs, token);
           throw new DelayedError();
         }
 
         if (authRefused) {
-          const refusals = (authRefusalsByJob.get(jobId) ?? 0) + 1;
+          const refusals = await client.incr(arKey);
+          await client.expire(arKey, COUNT_TTL_SECONDS);
           if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
-            authRefusalsByJob.delete(jobId);
             throw new UnrecoverableError(
               failureDetail || `Job ${jobId} delivery refused as unauthenticated`
             );
           }
-          authRefusalsByJob.set(jobId, refusals);
           await releaseGate();
           await job.moveToDelayed(Date.now() + QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS, token);
           throw new DelayedError();
         }
 
-        authRefusalsByJob.delete(jobId);
+        await client.del(arKey);
         throw new Error(failureDetail || `Job ${jobId} delivery failed`);
       } catch (err) {
         if (!(err instanceof DelayedError)) {
@@ -578,7 +577,12 @@ export async function createQueue(options: {
     const clearJobCounts = (jobId: string) => {
       void getRedisClient()
         .then((client) =>
-          client.del(deliveryCountKey(jobId), handoffCountKey(jobId), ownerKey(jobId))
+          client.del(
+            deliveryCountKey(jobId),
+            handoffCountKey(jobId),
+            authRefusalCountKey(jobId),
+            ownerKey(jobId)
+          )
         )
         .catch((err) => debug('Failed to clean up job counts:', err));
     };
@@ -586,17 +590,13 @@ export async function createQueue(options: {
     // Counts stay until BullMQ has accepted the terminal outcome. Clearing
     // earlier let a crash after ack wipe counters before completion landed.
     workflowWorker.on('completed', (job) => {
-      if (job?.id) {
-        authRefusalsByJob.delete(job.id);
-        clearJobCounts(job.id);
-      }
+      if (job?.id) clearJobCounts(job.id);
     });
 
     workflowWorker.on('failed', (job) => {
       // Final failure: no further deliveries. Drop leftover counters and the
       // owner marker. A stale in-flight delivery cannot revive the job.
       if (job?.id && typeof job.finishedOn === 'number') {
-        authRefusalsByJob.delete(job.id);
         clearJobCounts(job.id);
       }
     });

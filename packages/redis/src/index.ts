@@ -173,7 +173,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
           });
         }
 
-        const [streamerResult, queueResult] = await Promise.all([
+        const [streamerSettled, queueSettled] = await Promise.allSettled([
           createStreamer({ redis: client, config }),
           createQueue({
             redisUrl,
@@ -182,6 +182,20 @@ export function createWorld(config: RedisWorldConfig = {}): World {
             auth: queueAuth,
           }),
         ]);
+        if (streamerSettled.status === 'rejected' || queueSettled.status === 'rejected') {
+          if (streamerSettled.status === 'fulfilled') {
+            await streamerSettled.value.close().catch(() => {});
+          }
+          if (queueSettled.status === 'fulfilled') {
+            await queueSettled.value.close().catch(() => {});
+          }
+          if (streamerSettled.status === 'rejected') {
+            throw streamerSettled.reason;
+          }
+          throw (queueSettled as PromiseRejectedResult).reason;
+        }
+        const streamerResult = streamerSettled.value;
+        const queueResult = queueSettled.value;
         let storageResult: Awaited<ReturnType<typeof createStorage>>;
         try {
           storageResult = await createStorage({

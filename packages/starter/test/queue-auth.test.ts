@@ -5,7 +5,7 @@
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateQueueAuthKey, getQueueAuthKey, verifyQueueAuthKey } from '@workflow/utils';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { queueAuthTests } from '@workflow-worlds/testing';
 import { createQueueAuth } from '../src/queue-auth.js';
 
@@ -61,7 +61,8 @@ describe('createQueueAuth security invariants', () => {
     }
   });
 
-  it('does not start overlapping store lookups while an earlier slow lookup is still pending', async () => {
+  it('does not start overlapping store lookups across the timeout boundary and discards late reads', async () => {
+    vi.useFakeTimers();
     const validKey = generateQueueAuthKey();
     let calls = 0;
     let release!: (value: string) => void;
@@ -73,14 +74,31 @@ describe('createQueueAuth security invariants', () => {
     });
     try {
       const p1 = verifyQueueAuthKey(validKey);
+      // Cross the 5 s caller timeout while the backend lookup is still pending.
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(await p1).toBe(false);
+      expect(calls).toBe(1);
+
+      // A second request after timeout must attach to the still-pending lookup, not start another.
       const p2 = verifyQueueAuthKey(validKey);
-      await new Promise((r) => setTimeout(r, 300));
       expect(calls).toBe(1);
+
+      // Advance past the 60 s revocation window before the stalled backend finally responds.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await p2).toBe(false);
       release(validKey);
-      expect(await Promise.all([p1, p2])).toEqual([true, true]);
-      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // The late read must not be cached past its 60 s start-time window.
+      // Triggering verify now must start a fresh lookup (call #2) rather than matching cache.
+      const p3 = verifyQueueAuthKey(validKey);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(2);
+      release(validKey);
+      expect(await p3).toBe(true);
     } finally {
       auth.close();
+      vi.useRealTimers();
     }
   });
 });

@@ -170,6 +170,7 @@ interface QueuedMessage {
   deliveryCount?: number;
   handoffs?: number;
   failures?: number;
+  authRefusals?: number;
   maxRetries: number;
   createdAt: Date;
   updatedAt: Date;
@@ -459,7 +460,6 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
     gateTimers: new Set(),
     shutdownController: null,
   };
-  const authRefusalsByMessage = new Map<MessageId, number>();
 
   // =========================================================================
   // Per-Run Orchestrator Gate
@@ -603,7 +603,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
       },
       {
         $set: { status: 'completed', updatedAt: now },
-        $unset: { lockToken: '', lockedUntil: '' },
+        $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
       }
     );
     return result.modifiedCount > 0;
@@ -631,7 +631,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
             lastError: { ...error, timestamp: now },
             updatedAt: now,
           },
-          $unset: { lockToken: '', lockedUntil: '' },
+          $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
         }
       );
     } else {
@@ -648,7 +648,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
             updatedAt: now,
           },
           $inc: { attempt: 1 },
-          $unset: { lockToken: '', lockedUntil: '' },
+          $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
         }
       );
     }
@@ -671,6 +671,29 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         $set: {
           status: 'pending',
           scheduledFor,
+          updatedAt: now,
+        },
+        $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
+      }
+    );
+  }
+
+  async function rescheduleAuthRefusal(
+    messageId: MessageId,
+    lockToken: string,
+    delayMs: number,
+    authRefusals: number
+  ): Promise<void> {
+    const now = new Date();
+    const scheduledFor = new Date(now.getTime() + delayMs);
+
+    await messagesCollection.updateOne(
+      { messageId, lockToken, status: 'processing' },
+      {
+        $set: {
+          status: 'pending',
+          scheduledFor,
+          authRefusals,
           updatedAt: now,
         },
         $unset: { lockToken: '', lockedUntil: '' },
@@ -777,7 +800,6 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
-          authRefusalsByMessage.delete(current.messageId);
           const success = await completeMessage(current.messageId, lockToken);
           if (!success) {
             debug('Lock lost during completion:', current.messageId);
@@ -786,7 +808,6 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         }
 
         if (outcome.kind === 'handoff') {
-          authRefusalsByMessage.delete(current.messageId);
           const now = new Date();
           if (state.isShuttingDown) {
             await messagesCollection.updateOne(
@@ -794,7 +815,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
               {
                 $inc: { handoffs: 1 },
                 $set: { status: 'pending', scheduledFor: now, updatedAt: now },
-                $unset: { lockToken: '', lockedUntil: '' },
+                $unset: { lockToken: '', lockedUntil: '', authRefusals: '' },
               }
             );
             return;
@@ -804,6 +825,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
             {
               $inc: { handoffs: 1 },
               $set: { lockedUntil: new Date(now.getTime() + lockDurationMs), updatedAt: now },
+              $unset: { authRefusals: '' },
             }
           );
           if (gateRunId !== undefined) {
@@ -813,15 +835,13 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         }
 
         if (outcome.kind === 'redeliver') {
-          authRefusalsByMessage.delete(current.messageId);
           await rescheduleMessage(current.messageId, lockToken, outcome.delayMs);
           return;
         }
 
         if (authRefused) {
-          const refusals = (authRefusalsByMessage.get(current.messageId) ?? 0) + 1;
+          const refusals = (current.authRefusals ?? 0) + 1;
           if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
-            authRefusalsByMessage.delete(current.messageId);
             await failMessage(
               current.messageId,
               lockToken,
@@ -836,16 +856,15 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
             });
             return;
           }
-          authRefusalsByMessage.set(current.messageId, refusals);
-          await rescheduleMessage(
+          await rescheduleAuthRefusal(
             current.messageId,
             lockToken,
-            QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
+            QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
+            refusals
           );
           return;
         }
 
-        authRefusalsByMessage.delete(current.messageId);
         const nextFailures = (current.failures ?? 0) + 1;
         const backoff = failureBackoffMs(cls, nextFailures, current.maxRetries ?? maxRetries);
         await failMessage(current.messageId, lockToken, failureError, nextFailures, backoff);
