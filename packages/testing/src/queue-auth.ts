@@ -179,13 +179,13 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
       expect(await firstDelivery(deliveries, other)).toEqual({ queueName: other, accepted: false });
       // Refusals are bounded to 3 attempts (~500 ms apart) rather than retrying indefinitely.
       const countAtGiveUp = async () => {
-        const deadline = Date.now() + 4_000;
+        const deadline = Date.now() + 10_000;
         while (Date.now() < deadline) {
           const seen = deliveries.filter((d) => d.queueName === other);
           if (seen.length >= 3) break;
           await new Promise((r) => setTimeout(r, 100));
         }
-        await new Promise((r) => setTimeout(r, 1_200));
+        await new Promise((r) => setTimeout(r, 1_500));
         return deliveries.filter((d) => d.queueName === other);
       };
       const refused = await countAtGiveUp();

@@ -97,6 +97,14 @@ end
 return 0
 `;
 
+/** Clear a per-job key only when this delivery still owns the message. */
+export const DEL_KEY_IF_OWNER_SCRIPT = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[2])
+end
+return 0
+`;
+
 /**
  * A job carries its message pre-encoded: BullMQ stores job data as plain
  * JSON, which would turn a step dispatch's `Uint8Array` input into an object
@@ -369,12 +377,12 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
-          await client.del(arKey);
           // BullMQ must accept the delay before we count a handoff. Incrementing
           // first let a lost lock bump handoffs even though moveToDelayed then
           // threw, so the next delivery kept the same attempt. Owner-gate the
-          // incr so a successor that already claimed the message is untouched.
+          // writes so a successor that already claimed the message is untouched.
           await job.moveToDelayed(Date.now(), token);
+          await client.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, ownKey, arKey, deliveryToken);
           await client.eval(
             INCR_HANDOFF_IF_OWNER_SCRIPT,
             2,
@@ -388,26 +396,36 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'redeliver') {
-          await client.del(arKey);
-          await releaseGate();
           await job.moveToDelayed(Date.now() + outcome.delayMs, token);
+          await client.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, ownKey, arKey, deliveryToken);
+          await releaseGate();
           throw new DelayedError();
         }
 
         if (authRefused) {
-          const refusals = await client.incr(arKey);
-          await client.expire(arKey, COUNT_TTL_SECONDS);
-          if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+          const currentRefusals = Number((await client.get(arKey)) ?? 0);
+          if (currentRefusals + 1 >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            if ((await client.get(ownKey)) !== deliveryToken) {
+              return;
+            }
             throw new UnrecoverableError(
               failureDetail || `Job ${jobId} delivery refused as unauthenticated`
             );
           }
-          await releaseGate();
           await job.moveToDelayed(Date.now() + QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS, token);
+          await client.eval(
+            INCR_HANDOFF_IF_OWNER_SCRIPT,
+            2,
+            ownKey,
+            arKey,
+            deliveryToken,
+            String(COUNT_TTL_SECONDS)
+          );
+          await releaseGate();
           throw new DelayedError();
         }
 
-        await client.del(arKey);
+        await client.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, ownKey, arKey, deliveryToken);
         throw new Error(failureDetail || `Job ${jobId} delivery failed`);
       } catch (err) {
         if (!(err instanceof DelayedError)) {

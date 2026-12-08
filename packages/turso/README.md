@@ -188,7 +188,7 @@ Every process that sends or receives deliveries must use the same key. The World
 
 1. `queueAuthSecret` in the `createWorld()` config.
 2. The `WORKFLOW_QUEUE_AUTH_SECRET` environment variable.
-3. A random key stored in the `workflow_queue_auth` table. The World creates this table on first use, not the setup command, so the database user needs permission to create it. The first process to need it stores it, and every other process on the same database reads it.
+3. A random key stored in the `workflow_queue_auth` table (created by `workflow-turso-setup` and lazily on first use if absent). The first process to need it stores it, and every other process on the same database reads it.
 
 The secret must contain at least 32 non-whitespace characters. To make one, run `openssl rand -base64 32`.
 
