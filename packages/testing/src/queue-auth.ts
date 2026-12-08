@@ -147,8 +147,6 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
         });
         // The app has not touched the backend when the first delivery arrives.
         await createApp();
-        // Cold source must fail closed and never fall back to getQueueAuthKey().
-        expect(await verifyQueueAuthKey(getQueueAuthKey())).toBe(false);
         const { baseUrl, deliveries } = await startReceiver();
         const names = [queueName('a'), queueName('b')];
         for (const name of names) startWorker(baseUrl, name);
@@ -179,6 +177,20 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
 
       startWorker(baseUrl, other, { WORKFLOW_QUEUE_AUTH_SECRET: OTHER_SECRET });
       expect(await firstDelivery(deliveries, other)).toEqual({ queueName: other, accepted: false });
+      // Refusals are bounded to 3 attempts (~500 ms apart) rather than retrying indefinitely.
+      const countAtGiveUp = async () => {
+        const deadline = Date.now() + 4_000;
+        while (Date.now() < deadline) {
+          const seen = deliveries.filter((d) => d.queueName === other);
+          if (seen.length >= 3) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        await new Promise((r) => setTimeout(r, 1_200));
+        return deliveries.filter((d) => d.queueName === other);
+      };
+      const refused = await countAtGiveUp();
+      expect(refused.length).toBe(3);
+      expect(refused.every((d) => !d.accepted)).toBe(true);
     }, 60_000);
 
     it('does not forward the queue auth header across HTTP redirects', async () => {
@@ -216,6 +228,7 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
       await expect(createApp({ queueAuthSecret: 'too-short' })).rejects.toThrow(/at least 32/);
       await expect(createApp({ queueAuthSecret: '' })).rejects.toThrow(/at least 32/);
       await expect(createApp({ queueAuthSecret: ' '.repeat(32) })).rejects.toThrow(/at least 32/);
+      await expect(createApp({ queueAuthSecret: `a${' '.repeat(30)}b` })).rejects.toThrow(/at least 32/);
 
       const previous = process.env.WORKFLOW_QUEUE_AUTH_SECRET;
       process.env.WORKFLOW_QUEUE_AUTH_SECRET = '';

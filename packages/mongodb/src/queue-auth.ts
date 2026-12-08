@@ -45,7 +45,7 @@ const RELOAD_INTERVAL_MS = 250;
  */
 const KEY_TTL_MS = 60_000;
 
-/** Caps how long a backend key read can hold a request or delivery open. */
+/** Caps how long a caller waits on a backend key read. */
 const STORE_TIMEOUT_MS = 5_000;
 
 /**
@@ -90,7 +90,8 @@ interface KeyState {
   loadedAt: number;
   isFixed: boolean;
   loaders: Array<() => Promise<string>>;
-  loading: Promise<string | undefined> | undefined;
+  /** Underlying backend read; stays set until that operation settles so timeouts cannot pile up reads. */
+  inFlight: Promise<string | undefined> | undefined;
   lastReloadAt: number;
 }
 
@@ -98,6 +99,10 @@ const keyStates = () =>
   globalSingleton('@workflow-worlds/queueAuthKeys', 1, () => ({
     byId: new Map<string, KeyState>(),
   }));
+
+function monotonicNow(): number {
+  return performance.now();
+}
 
 function resolveSecret(config: QueueAuthConfig): string | undefined {
   const raw =
@@ -107,7 +112,7 @@ function resolveSecret(config: QueueAuthConfig): string | undefined {
   if (raw === undefined) {
     return undefined;
   }
-  if (raw.trim().length < MIN_SECRET_LENGTH) {
+  if (raw.replace(/\s+/g, '').length < MIN_SECRET_LENGTH) {
     throw new Error(
       `The queue auth secret (queueAuthSecret or ${QUEUE_AUTH_SECRET_ENV}) must contain at least ${MIN_SECRET_LENGTH} non-whitespace characters`
     );
@@ -138,31 +143,36 @@ function parseStoredKey(value: unknown): string {
   return value as string;
 }
 
-function isFresh(state: KeyState, now = Date.now()): boolean {
+function isFresh(state: KeyState, now = monotonicNow()): boolean {
   return state.key !== undefined && (state.isFixed || now - state.loadedAt < KEY_TTL_MS);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
+function awaitBounded(
+  promise: Promise<string | undefined>,
+  ms: number,
+  state: KeyState
+): Promise<string | undefined> {
+  return new Promise<string | undefined>((resolve) => {
     const timer = setTimeout(() => {
-      reject(new Error(`Timed out reading queue auth key after ${ms}ms`));
+      debug(`Timed out waiting for queue auth key after ${ms}ms`);
+      if (!isFresh(state)) {
+        state.key = undefined;
+        state.loadedAt = Number.NEGATIVE_INFINITY;
+        resolve(undefined);
+      } else {
+        resolve(state.key);
+      }
     }, ms);
     timer.unref?.();
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      }
-    );
+    promise.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    });
   });
 }
 
-function reload(state: KeyState): Promise<string | undefined> {
-  state.loading ??= (async () => {
+function startReload(state: KeyState): Promise<string | undefined> {
+  state.inFlight ??= (async () => {
     const loader = state.loaders[state.loaders.length - 1];
     if (!loader) {
       state.key = undefined;
@@ -170,9 +180,9 @@ function reload(state: KeyState): Promise<string | undefined> {
       return undefined;
     }
     try {
-      const key = await withTimeout(loader(), STORE_TIMEOUT_MS);
+      const key = await loader();
       state.key = key;
-      state.loadedAt = state.isFixed ? Number.POSITIVE_INFINITY : Date.now();
+      state.loadedAt = state.isFixed ? Number.POSITIVE_INFINITY : monotonicNow();
       return key;
     } catch (error) {
       debug('Could not load the queue auth key:', String(error));
@@ -184,21 +194,24 @@ function reload(state: KeyState): Promise<string | undefined> {
       return state.key;
     }
   })().finally(() => {
-    state.loading = undefined;
+    state.inFlight = undefined;
   });
-  return state.loading;
+  return awaitBounded(state.inFlight, STORE_TIMEOUT_MS, state);
 }
 
 function reloadRateLimited(state: KeyState): Promise<string | undefined> {
   if (state.isFixed) {
     return Promise.resolve(state.key);
   }
-  const now = Date.now();
-  if (!state.loading && now - state.lastReloadAt < RELOAD_INTERVAL_MS) {
+  if (state.inFlight) {
+    return awaitBounded(state.inFlight, STORE_TIMEOUT_MS, state);
+  }
+  const now = monotonicNow();
+  if (now - state.lastReloadAt < RELOAD_INTERVAL_MS) {
     return Promise.resolve(isFresh(state, now) ? state.key : undefined);
   }
   state.lastReloadAt = now;
-  return reload(state);
+  return startReload(state);
 }
 
 /**
@@ -226,7 +239,7 @@ export function createQueueAuth(
       loadedAt: fixedKey === undefined ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY,
       isFixed: fixedKey !== undefined,
       loaders: [],
-      loading: undefined,
+      inFlight: undefined,
       lastReloadAt: Number.NEGATIVE_INFINITY,
     };
     byId.set(id, created);
@@ -242,7 +255,7 @@ export function createQueueAuth(
 
   return {
     async headers() {
-      const key = isFresh(shared) ? shared.key : await reload(shared);
+      const key = isFresh(shared) ? shared.key : await startReload(shared);
       if (key === undefined) {
         throw new Error('No queue auth key: the backend could not be read');
       }

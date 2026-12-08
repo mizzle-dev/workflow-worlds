@@ -151,6 +151,7 @@ export function createQueue(config: QueueConfig): {
   let pollTimeout: ReturnType<typeof setTimeout> | null = null;
   let repollRequested = false;
   const leaseIntervals = new Set<ReturnType<typeof setInterval>>();
+  const authRefusalsByMessage = new Map<MessageId, number>();
 
   function schedulePoll(delayMs: number): void {
     if (!isRunning || isShuttingDown) return;
@@ -251,6 +252,7 @@ export function createQueue(config: QueueConfig): {
     const outcome = interpretHandlerResult(cls, result);
 
     if (outcome.kind === 'ack') {
+      authRefusalsByMessage.delete(messageId);
       await client.execute({
         sql: `UPDATE queue_messages
               SET status = 'completed', lease_until = NULL, processed_at = ?
@@ -261,6 +263,7 @@ export function createQueue(config: QueueConfig): {
     }
 
     if (outcome.kind === 'handoff') {
+      authRefusalsByMessage.delete(messageId);
       await client.execute({
         sql: `UPDATE queue_messages
               SET status = 'pending', lease_until = NULL, not_before = ?, handoffs = handoffs + 1
@@ -271,6 +274,7 @@ export function createQueue(config: QueueConfig): {
     }
 
     if (outcome.kind === 'redeliver') {
+      authRefusalsByMessage.delete(messageId);
       const notBefore = new Date(Date.now() + outcome.delayMs).toISOString();
       await client.execute({
         sql: `UPDATE queue_messages
@@ -281,12 +285,33 @@ export function createQueue(config: QueueConfig): {
       return;
     }
 
+    if (authRefused) {
+      const refusals = (authRefusalsByMessage.get(messageId) ?? 0) + 1;
+      if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+        authRefusalsByMessage.delete(messageId);
+        await client.execute({
+          sql: `UPDATE queue_messages
+                SET status = 'failed', lease_until = NULL, processed_at = ?
+                WHERE message_id = ? AND delivery_count = ?`,
+          args: [new Date().toISOString(), messageId, deliveryCount],
+        });
+        debug('Max queue auth refusal retries reached for:', { messageId, queueName, refusals });
+        return;
+      }
+      authRefusalsByMessage.set(messageId, refusals);
+      const notBefore = new Date(Date.now() + QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS).toISOString();
+      await client.execute({
+        sql: `UPDATE queue_messages
+              SET status = 'pending', lease_until = NULL, not_before = ?
+              WHERE message_id = ? AND delivery_count = ?`,
+        args: [notBefore, messageId, deliveryCount],
+      });
+      return;
+    }
+
+    authRefusalsByMessage.delete(messageId);
     const nextFailures = failures + 1;
-    const backoff = authRefused
-      ? nextFailures >= QUEUE_AUTH_MAX_REFUSAL_RETRIES
-        ? 'give-up'
-        : QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
-      : failureBackoffMs(cls, nextFailures, MAX_RETRIES);
+    const backoff = failureBackoffMs(cls, nextFailures, MAX_RETRIES);
 
     if (backoff === 'give-up') {
       await client.execute({

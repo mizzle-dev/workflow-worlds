@@ -37,12 +37,15 @@ function getClientInstanceId(client: RedisClient): number {
 
 async function waitForRedisReady(client: RedisClient, timeoutMs: number): Promise<void> {
   if (client.status === 'ready') return;
+  if (typeof client.once !== 'function') {
+    throw new Error('Redis client is not ready');
+  }
   await new Promise<void>((resolve, reject) => {
     const cleanup = () => {
       clearTimeout(timer);
-      client.off('ready', onReady);
-      client.off('error', onError);
-      client.off('end', onEnd);
+      client.removeListener?.('ready', onReady);
+      client.removeListener?.('error', onError);
+      client.removeListener?.('end', onEnd);
     };
     const onReady = () => {
       cleanup();
@@ -134,8 +137,8 @@ export function createWorld(config: RedisWorldConfig = {}): World {
   const keyPrefix = config.keyPrefix ?? 'workflow';
 
   const storeId = config.client
-    ? `redis:client:${getClientInstanceId(config.client)}/${keyPrefix}`
-    : `redis:${redisUrl}/${keyPrefix}`;
+    ? JSON.stringify(['redis-client', getClientInstanceId(config.client), keyPrefix])
+    : JSON.stringify(['redis', redisUrl, keyPrefix]);
 
   // Registered now, not on first use: this process's flow route checks
   // deliveries before anything else touches Redis. Kept independent of
@@ -179,11 +182,20 @@ export function createWorld(config: RedisWorldConfig = {}): World {
             auth: queueAuth,
           }),
         ]);
-        const storageResult = await createStorage({
-          redis: client,
-          config,
-          purgeRunStreams: streamerResult.purgeRunStreams,
-        });
+        let storageResult: Awaited<ReturnType<typeof createStorage>>;
+        try {
+          storageResult = await createStorage({
+            redis: client,
+            config,
+            purgeRunStreams: streamerResult.purgeRunStreams,
+          });
+        } catch (error) {
+          await Promise.all([
+            streamerResult.close().catch(() => {}),
+            queueResult.close().catch(() => {}),
+          ]);
+          throw error;
+        }
 
         debug('Initialization complete');
 

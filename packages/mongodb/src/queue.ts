@@ -459,6 +459,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
     gateTimers: new Set(),
     shutdownController: null,
   };
+  const authRefusalsByMessage = new Map<MessageId, number>();
 
   // =========================================================================
   // Per-Run Orchestrator Gate
@@ -776,6 +777,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
+          authRefusalsByMessage.delete(current.messageId);
           const success = await completeMessage(current.messageId, lockToken);
           if (!success) {
             debug('Lock lost during completion:', current.messageId);
@@ -784,6 +786,7 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         }
 
         if (outcome.kind === 'handoff') {
+          authRefusalsByMessage.delete(current.messageId);
           const now = new Date();
           if (state.isShuttingDown) {
             await messagesCollection.updateOne(
@@ -810,16 +813,41 @@ export async function createQueue(config: QueueConfig, auth?: QueueAuth): Promis
         }
 
         if (outcome.kind === 'redeliver') {
+          authRefusalsByMessage.delete(current.messageId);
           await rescheduleMessage(current.messageId, lockToken, outcome.delayMs);
           return;
         }
 
+        if (authRefused) {
+          const refusals = (authRefusalsByMessage.get(current.messageId) ?? 0) + 1;
+          if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            authRefusalsByMessage.delete(current.messageId);
+            await failMessage(
+              current.messageId,
+              lockToken,
+              failureError,
+              current.failures ?? 0,
+              'give-up'
+            );
+            debug('Max queue auth refusal retries reached for:', {
+              messageId: current.messageId,
+              queueName: current.queueName,
+              refusals,
+            });
+            return;
+          }
+          authRefusalsByMessage.set(current.messageId, refusals);
+          await rescheduleMessage(
+            current.messageId,
+            lockToken,
+            QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
+          );
+          return;
+        }
+
+        authRefusalsByMessage.delete(current.messageId);
         const nextFailures = (current.failures ?? 0) + 1;
-        const backoff = authRefused
-          ? nextFailures >= QUEUE_AUTH_MAX_REFUSAL_RETRIES
-            ? 'give-up'
-            : QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
-          : failureBackoffMs(cls, nextFailures, current.maxRetries ?? maxRetries);
+        const backoff = failureBackoffMs(cls, nextFailures, current.maxRetries ?? maxRetries);
         await failMessage(current.messageId, lockToken, failureError, nextFailures, backoff);
         debug('Message processing failed:', {
           messageId: current.messageId,

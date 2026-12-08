@@ -794,7 +794,7 @@ describe('storage.ts spec 9 fence and single-orchestrator rules (simulated Redis
 });
 
 describe('index.ts capabilities and mintedSpecVersion', () => {
-  test('declares inBandFence, maxConcurrency and rateLimits, defaults to spec 10, respects WORKFLOW_SPEC_VERSION', () => {
+  test('declares inBandFence, maxConcurrency and rateLimits, defaults to spec 10, respects WORKFLOW_SPEC_VERSION', async () => {
     const fake = createFakeRedis();
     const prev = process.env.WORKFLOW_SPEC_VERSION;
     const capabilities = {
@@ -804,20 +804,28 @@ describe('index.ts capabilities and mintedSpecVersion', () => {
       hookRetention: { active: true },
       hookForceClaim: true,
     };
+    const worlds: Array<ReturnType<typeof createWorld>> = [];
     try {
       delete process.env.WORKFLOW_SPEC_VERSION;
       const world10 = createWorld({ client: fake.redis });
+      worlds.push(world10);
       expect(world10.capabilities).toEqual(capabilities);
       expect(world10.specVersion).toBe(SPEC_VERSION_RATE_LIMITS);
 
       process.env.WORKFLOW_SPEC_VERSION = '9';
-      expect(createWorld({ client: fake.redis }).specVersion).toBe(SPEC9);
+      const world9 = createWorld({ client: fake.redis });
+      worlds.push(world9);
+      expect(world9.specVersion).toBe(SPEC9);
 
       process.env.WORKFLOW_SPEC_VERSION = '8';
       const world8 = createWorld({ client: fake.redis });
+      worlds.push(world8);
       expect(world8.capabilities).toEqual(capabilities);
       expect(world8.specVersion).toBe(SPEC8);
     } finally {
+      for (const w of worlds) {
+        await w.close?.();
+      }
       if (prev === undefined) delete process.env.WORKFLOW_SPEC_VERSION;
       else process.env.WORKFLOW_SPEC_VERSION = prev;
     }

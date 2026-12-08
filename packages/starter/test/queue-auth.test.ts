@@ -60,4 +60,27 @@ describe('createQueueAuth security invariants', () => {
       auth1.close();
     }
   });
+
+  it('does not start overlapping store lookups while an earlier slow lookup is still pending', async () => {
+    const validKey = generateQueueAuthKey();
+    let calls = 0;
+    let release!: (value: string) => void;
+    const auth = createQueueAuth(`unit-inflight-${Date.now()}`, {}, () => {
+      calls++;
+      return new Promise<string>((resolve) => {
+        release = resolve;
+      });
+    });
+    try {
+      const p1 = verifyQueueAuthKey(validKey);
+      const p2 = verifyQueueAuthKey(validKey);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(calls).toBe(1);
+      release(validKey);
+      expect(await Promise.all([p1, p2])).toEqual([true, true]);
+      expect(calls).toBe(1);
+    } finally {
+      auth.close();
+    }
+  });
 });

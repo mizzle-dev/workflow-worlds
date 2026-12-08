@@ -72,6 +72,7 @@ interface BufferedMessage {
   deliveryCount: number;
   handoffs: number;
   failures: number;
+  authRefusals: number;
   liveKey?: string;
 }
 
@@ -246,26 +247,37 @@ export function createQueue(config: QueueConfig = {}): {
         const outcome = interpretHandlerResult(msg.cls, result);
 
         if (outcome.kind === 'ack') {
+          msg.authRefusals = 0;
           clearLiveKey(msg);
           break;
         }
 
         if (outcome.kind === 'handoff') {
+          msg.authRefusals = 0;
           msg.handoffs += 1;
           continue;
         }
 
         if (outcome.kind === 'redeliver') {
+          msg.authRefusals = 0;
           nextDelayMs = outcome.delayMs;
           break;
         }
 
+        if (result.authRefused) {
+          msg.authRefusals += 1;
+          if (msg.authRefusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            debug('Max queue auth refusal retries reached for:', msg.queueName);
+            clearLiveKey(msg);
+            break;
+          }
+          nextDelayMs = QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS;
+          break;
+        }
+
+        msg.authRefusals = 0;
         msg.failures += 1;
-        const backoff = result.authRefused
-          ? msg.failures >= QUEUE_AUTH_MAX_REFUSAL_RETRIES
-            ? 'give-up'
-            : QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS
-          : failureBackoffMs(msg.cls, msg.failures);
+        const backoff = failureBackoffMs(msg.cls, msg.failures);
         if (backoff === 'give-up') {
           debug('Max retries reached for:', msg.queueName);
           clearLiveKey(msg);
@@ -346,6 +358,7 @@ export function createQueue(config: QueueConfig = {}): {
         deliveryCount: 0,
         handoffs: 0,
         failures: 0,
+        authRefusals: 0,
         liveKey: mode === 'while-live' ? opts!.idempotencyKey : undefined,
       };
 

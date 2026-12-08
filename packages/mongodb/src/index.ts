@@ -114,10 +114,14 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
   // deliveries before anything else touches the database. Kept independent of
   // ensureInitialized() so a transient outage on a forged request cannot poison
   // World initialization.
-  const queueAuth = createQueueAuth(`mongodb:${mongoUri}/${databaseName}`, config, async (candidate) => {
-    await client.connect();
-    return storeQueueAuthKey(client, databaseName, candidate);
-  });
+  const queueAuth = createQueueAuth(
+    JSON.stringify(['mongodb', mongoUri, databaseName]),
+    config,
+    async (candidate) => {
+      await client.connect();
+      return storeQueueAuthKey(client, databaseName, candidate);
+    }
+  );
 
   // Track initialization
   let initPromise: Promise<{
@@ -137,15 +141,22 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
         debug('Connected. Initializing components...');
 
         const streamerResult = await createStreamer({ ...resolvedConfig, client, databaseName });
-        const [storageResult, queueResult] = await Promise.all([
-          createStorage({
-            ...resolvedConfig,
-            client,
-            databaseName,
-            purgeRunStreams: streamerResult.purgeRunStreams,
-          }),
-          createQueue({ ...resolvedConfig, client, databaseName }, queueAuth),
-        ]);
+        let storageResult: Awaited<ReturnType<typeof createStorage>>;
+        let queueResult: Awaited<ReturnType<typeof createQueue>>;
+        try {
+          [storageResult, queueResult] = await Promise.all([
+            createStorage({
+              ...resolvedConfig,
+              client,
+              databaseName,
+              purgeRunStreams: streamerResult.purgeRunStreams,
+            }),
+            createQueue({ ...resolvedConfig, client, databaseName }, queueAuth),
+          ]);
+        } catch (error) {
+          await streamerResult.close().catch(() => {});
+          throw error;
+        }
 
         debug('Initialization complete');
 

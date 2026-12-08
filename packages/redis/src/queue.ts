@@ -30,6 +30,7 @@ import {
 } from '@workflow/world';
 import {
   QUEUE_AUTH_MAX_REFUSAL_RETRIES,
+  QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS,
   type QueueAuth,
   type QueueAuthConfig,
 } from './queue-auth.js';
@@ -162,12 +163,20 @@ export async function storeQueueAuthKey(
   keyPrefix: string,
   candidate: string
 ): Promise<string> {
-  return (await redis.eval(
-    STORE_QUEUE_AUTH_KEY_SCRIPT,
-    1,
-    `${keyPrefix}:queue-auth-key`,
-    candidate
-  )) as string;
+  try {
+    return (await redis.eval(
+      STORE_QUEUE_AUTH_KEY_SCRIPT,
+      1,
+      `${keyPrefix}:queue-auth-key`,
+      candidate
+    )) as string;
+  } catch (error) {
+    // A non-string Redis value at the key slot is malformed storage, not a transient outage.
+    if (/WRONGTYPE/i.test(String(error))) {
+      return '';
+    }
+    throw error;
+  }
 }
 
 /**
@@ -235,6 +244,7 @@ export async function createQueue(options: {
   // Track workers for shutdown
   let workflowWorker: Worker<JobData> | null = null;
   let isStarted = false;
+  const authRefusalsByJob = new Map<string, number>();
 
   /**
    * Creates a worker processor function for the workflow queue.
@@ -351,6 +361,7 @@ export async function createQueue(options: {
         const outcome = interpretHandlerResult(cls, handlerResult);
 
         if (outcome.kind === 'ack') {
+          authRefusalsByJob.delete(jobId);
           // Do not clear delivery counts here. BullMQ only records completion
           // after this processor returns; clearing first let a crash before
           // that record redeliver with attempt 1. Cleanup runs on `completed`.
@@ -358,6 +369,7 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
+          authRefusalsByJob.delete(jobId);
           // BullMQ must accept the delay before we count a handoff. Incrementing
           // first let a lost lock bump handoffs even though moveToDelayed then
           // threw, so the next delivery kept the same attempt. Owner-gate the
@@ -376,17 +388,27 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'redeliver') {
+          authRefusalsByJob.delete(jobId);
           await releaseGate();
           await job.moveToDelayed(Date.now() + outcome.delayMs, token);
           throw new DelayedError();
         }
 
-        if (authRefused && job.attemptsMade + 1 >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
-          throw new UnrecoverableError(
-            failureDetail || `Job ${jobId} delivery refused as unauthenticated`
-          );
+        if (authRefused) {
+          const refusals = (authRefusalsByJob.get(jobId) ?? 0) + 1;
+          if (refusals >= QUEUE_AUTH_MAX_REFUSAL_RETRIES) {
+            authRefusalsByJob.delete(jobId);
+            throw new UnrecoverableError(
+              failureDetail || `Job ${jobId} delivery refused as unauthenticated`
+            );
+          }
+          authRefusalsByJob.set(jobId, refusals);
+          await releaseGate();
+          await job.moveToDelayed(Date.now() + QUEUE_AUTH_REFUSAL_RETRY_DELAY_MS, token);
+          throw new DelayedError();
         }
 
+        authRefusalsByJob.delete(jobId);
         throw new Error(failureDetail || `Job ${jobId} delivery failed`);
       } catch (err) {
         if (!(err instanceof DelayedError)) {
@@ -564,13 +586,17 @@ export async function createQueue(options: {
     // Counts stay until BullMQ has accepted the terminal outcome. Clearing
     // earlier let a crash after ack wipe counters before completion landed.
     workflowWorker.on('completed', (job) => {
-      if (job?.id) clearJobCounts(job.id);
+      if (job?.id) {
+        authRefusalsByJob.delete(job.id);
+        clearJobCounts(job.id);
+      }
     });
 
     workflowWorker.on('failed', (job) => {
       // Final failure: no further deliveries. Drop leftover counters and the
       // owner marker. A stale in-flight delivery cannot revive the job.
       if (job?.id && typeof job.finishedOn === 'number') {
+        authRefusalsByJob.delete(job.id);
         clearJobCounts(job.id);
       }
     });

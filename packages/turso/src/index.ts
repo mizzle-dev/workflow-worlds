@@ -170,10 +170,14 @@ export function createWorld(config: TursoWorldConfig = {}): World {
   // deliveries before anything else touches the database. Kept independent of
   // ensureInitialized() so a transient outage on a forged request cannot poison
   // World initialization.
-  const queueAuth = createQueueAuth(`turso:${databaseUrl}`, config, async (candidate) => {
-    await configureLocalSqlitePragmas(clientCacheKey, client, databaseUrl);
-    return storeQueueAuthKey(client, candidate);
-  });
+  const queueAuth = createQueueAuth(
+    JSON.stringify(['turso', databaseUrl]),
+    config,
+    async (candidate) => {
+      await configureLocalSqlitePragmas(clientCacheKey, client, databaseUrl);
+      return storeQueueAuthKey(client, candidate);
+    }
+  );
 
   // Lazy initialization promise
   let initPromise: Promise<{
