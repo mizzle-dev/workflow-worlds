@@ -515,6 +515,8 @@ export APP_NAME="$APP_NAME"
 export NODE_OPTIONS="--enable-source-maps"
 export WORKFLOW_PUBLIC_MANIFEST="1"
 export WORKFLOW_SERVICE_URL="http://localhost:3000"
+# Every World here declares atomicStartHook, so a missing capability fails instead of skipping.
+export WORKFLOW_E2E_EXPECT_START_HOOK="1"
 export DEV_TEST_CONFIG="{\"name\":\"$APP_NAME\",\"project\":\"workbench-${APP_NAME}-workflow\",\"generatedStepPath\":\"app/.well-known/workflow/v1/step/route.js\",\"generatedWorkflowPath\":\"app/.well-known/workflow/v1/flow/route.js\",\"apiFilePath\":\"app/api/chat/route.ts\",\"apiFileImportPath\":\"../../..\"}"
 
 # =============================================================================

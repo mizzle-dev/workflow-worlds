@@ -206,6 +206,8 @@ jobs:
           WORKFLOW_TURSO_DATABASE_URL: 'file:${{ github.workspace }}/.upstream/workbench/nextjs-turbopack/workflow.db'
           WORKFLOW_PUBLIC_MANIFEST: '1'
           WORKFLOW_SERVICE_URL: 'http://localhost:3000'
+          # Every World here declares atomicStartHook, so a missing capability fails instead of skipping.
+          WORKFLOW_E2E_EXPECT_START_HOOK: '1'
           DEV_TEST_CONFIG: >-
             {"name":"nextjs-turbopack","project":"workbench-nextjs-turbopack-workflow",
             "generatedStepPath":"app/.well-known/workflow/v1/step/route.js",
@@ -323,6 +325,8 @@ jobs:
           WORKFLOW_MONGODB_DATABASE_NAME: 'workflow'
           WORKFLOW_PUBLIC_MANIFEST: '1'
           WORKFLOW_SERVICE_URL: 'http://localhost:3000'
+          # Every World here declares atomicStartHook, so a missing capability fails instead of skipping.
+          WORKFLOW_E2E_EXPECT_START_HOOK: '1'
           DEV_TEST_CONFIG: >-
             {"name":"nextjs-turbopack","project":"workbench-nextjs-turbopack-workflow",
             "generatedStepPath":"app/.well-known/workflow/v1/step/route.js",
@@ -436,6 +440,8 @@ jobs:
           WORKFLOW_REDIS_URI: 'redis://localhost:6379'
           WORKFLOW_PUBLIC_MANIFEST: '1'
           WORKFLOW_SERVICE_URL: 'http://localhost:3000'
+          # Every World here declares atomicStartHook, so a missing capability fails instead of skipping.
+          WORKFLOW_E2E_EXPECT_START_HOOK: '1'
           DEV_TEST_CONFIG: >-
             {"name":"nextjs-turbopack","project":"workbench-nextjs-turbopack-workflow",
             "generatedStepPath":"app/.well-known/workflow/v1/step/route.js",
