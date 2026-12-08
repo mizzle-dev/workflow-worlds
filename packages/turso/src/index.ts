@@ -230,6 +230,7 @@ export function createWorld(config: TursoWorldConfig = {}): World {
     rateLimits: true,
     hookRetention: { active: true },
     hookForceClaim: true,
+    atomicStartHook: { active: true },
   } as const;
 
   return {
