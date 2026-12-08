@@ -25,6 +25,8 @@ export interface QueueAuthTestOptions {
    * in-memory World, whose processes share nothing but a configured secret.
    */
   sharesStoredKey: boolean;
+  /** Optional config passed to both app and worker `createWorld()` calls. */
+  worldConfig?: Record<string, unknown>;
 }
 
 const SECRET = 'queue-auth-test-secret-0123456789abcdef';
@@ -32,7 +34,8 @@ const OTHER_SECRET = 'queue-auth-test-other-secret-0123456789';
 
 const WORKER = `
 const { default: createWorld } = await import(process.env.QUEUE_AUTH_WORLD_PATH);
-const world = createWorld({ baseUrl: process.env.QUEUE_AUTH_BASE_URL });
+const extra = process.env.QUEUE_AUTH_WORLD_CONFIG ? JSON.parse(process.env.QUEUE_AUTH_WORLD_CONFIG) : {};
+const world = createWorld({ ...extra, baseUrl: process.env.QUEUE_AUTH_BASE_URL });
 await world.queue(process.env.QUEUE_AUTH_QUEUE_NAME, { queueAuthTest: true });
 await world.start?.();
 `;
@@ -45,14 +48,16 @@ interface Delivery {
 export function queueAuthTests(options: QueueAuthTestOptions): void {
   describe('Queue Auth', () => {
     const cleanups: Array<() => Promise<unknown> | unknown> = [];
+    const workerStderr: string[] = [];
 
     afterEach(async () => {
+      workerStderr.length = 0;
       for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
     });
 
     async function createApp(config: Record<string, unknown> = {}): Promise<World> {
       const { default: createWorld } = await import(options.worldPath);
-      const world = createWorld(config) as World;
+      const world = createWorld({ ...options.worldConfig, ...config }) as World;
       cleanups.push(() => world.close?.());
       return world;
     }
@@ -85,8 +90,12 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
           QUEUE_AUTH_WORLD_PATH: options.worldPath,
           QUEUE_AUTH_BASE_URL: baseUrl,
           QUEUE_AUTH_QUEUE_NAME: queueName,
+          ...(options.worldConfig
+            ? { QUEUE_AUTH_WORLD_CONFIG: JSON.stringify(options.worldConfig) }
+            : {}),
         },
       });
+      child.stderr?.on('data', (chunk) => workerStderr.push(String(chunk)));
       cleanups.push(() => child.kill('SIGKILL'));
       return child;
     }
@@ -96,7 +105,14 @@ export function queueAuthTests(options: QueueAuthTestOptions): void {
       for (;;) {
         const delivery = deliveries.find((d) => d.queueName === queueName);
         if (delivery) return delivery;
-        if (Date.now() > deadline) throw new Error(`No delivery on ${queueName}`);
+        if (Date.now() > deadline) {
+          const detail = workerStderr.join('').trim();
+          throw new Error(
+            detail
+              ? `No delivery on ${queueName}\nWorker stderr:\n${detail}`
+              : `No delivery on ${queueName}`
+          );
+        }
         await new Promise((r) => setTimeout(r, 100));
       }
     }

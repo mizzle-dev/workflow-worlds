@@ -6,4 +6,6 @@
 import { queueAuthTests } from '@workflow-worlds/testing';
 import { worldPath } from './setup.js';
 
-queueAuthTests({ worldPath, sharesStoredKey: true });
+const keyPrefix = `test-queue-auth-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+queueAuthTests({ worldPath, sharesStoredKey: true, worldConfig: { keyPrefix } });
