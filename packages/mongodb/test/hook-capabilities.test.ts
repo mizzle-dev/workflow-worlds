@@ -20,10 +20,11 @@ const declaredCapabilities = runForceClaimTests
     } as const)
   : ({ hookRetention: { active: true } } as const);
 
-test('declares hookRetention, and hookForceClaim only on a replica set', () => {
+test('declares hookRetention, and hookForceClaim and atomicStartHook only on a replica set', () => {
   const { capabilities } = createWorld();
   expect(capabilities?.hookRetention).toEqual({ active: true });
   expect(Boolean(capabilities?.hookForceClaim)).toBe(runForceClaimTests);
+  expect(Boolean(capabilities?.atomicStartHook)).toBe(runForceClaimTests);
 });
 
 hookCapabilityTests({ createStorage, capabilities: declaredCapabilities });

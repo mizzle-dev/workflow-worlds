@@ -23,6 +23,7 @@ import {
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
+  START_HOOK_ADMISSION_DISABLED,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
@@ -68,6 +69,7 @@ import {
   type ListWorkflowRunsParams,
   type PaginatedResponse,
   type ResolveData,
+  type StartHook,
   type Step,
   type Storage,
   type Wait,
@@ -98,6 +100,14 @@ import {
   lostRoundBackoff,
   type TokenHolder,
 } from './hook-claim.js';
+import {
+  decideStartHookAdmission,
+  hookRetentionLimitMs,
+  refuseStartHookCreate,
+  startHookDecisionExpiresAt,
+  type StartHookDecision,
+  type StartHookEcho,
+} from './start-hook.js';
 import { generateUlid } from './utils.js';
 
 
@@ -118,10 +128,13 @@ type StepDocument = Step & Document;
 /**
  * `releaseAt` is set by the terminal sweep on a hook it retains, so it is
  * unset exactly while the hook's run is alive. `receiveWrites` exists only so
- * a delivery writes the hook and write-conflicts with a takeover deleting it.
+ * a delivery, or a start Hook refusal naming the hook's run, writes the hook
+ * and write-conflicts with a takeover or sweep that deletes or retains it.
  */
 type HookDocument = Hook & Document & { releaseAt?: Date; receiveWrites?: number };
 type WaitDocument = Wait & Document;
+type StartHookDecisionDocument = StartHookDecision & Document & { runId: string; expireAt: Date };
+type RunCreatedRequest = Extract<AnyEventRequest, { eventType: 'run_created' }>;
 interface EventDocument extends Document {
   runId: string;
   eventId: string;
@@ -333,6 +346,8 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
   const hooksCollection = db.collection<HookDocument>('hooks');
   const waitsCollection = db.collection<WaitDocument>('waits');
   const rateLimitsCollection = db.collection<RateLimitDocument>('rate_limits');
+  const startHookDecisionsCollection = db.collection<StartHookDecisionDocument>('startHookDecisions');
+  const retentionLimitMs = hookRetentionLimitMs(process.env.WORKFLOW_MONGODB_HOOK_RETENTION_LIMIT_DAYS);
 
   await migrateEventIndexes(eventsCollection);
 
@@ -355,6 +370,9 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     hooksCollection.createIndex({ releaseAt: 1 }, { expireAfterSeconds: 0 }),
 
     waitsCollection.createIndex({ runId: 1, waitId: 1 }, { unique: true }),
+
+    startHookDecisionsCollection.createIndex({ runId: 1 }, { unique: true }),
+    startHookDecisionsCollection.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }),
   ]);
 
   // Transactions need a replica set or a sharded cluster.
@@ -822,32 +840,21 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     throw new EntityConflictError(`Event '${data.eventType}' is not supported for legacy runs`);
   }
 
-  async function createRunEvent(
-    runId: string | null,
-    data: Extract<AnyEventRequest, { eventType: 'run_created' }>,
-    resolveData: EventsResolveData
-  ): Promise<EventResult> {
-    const effectiveRunId = runId || `wrun_${generateUlid()}`;
-    if (runId) {
-      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
-      if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
-    }
-    const eventData = data.eventData;
-    validateAttributeChanges(
-      Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
-      { allowReservedAttributes: eventData.allowReservedAttributes === true }
-    );
-    const now = new Date();
+  function newRun(
+    runId: string,
+    data: RunCreatedRequest,
+    now: Date,
+    startHook?: StartHookEcho
+  ): { run: WorkflowRun; eventDoc: EventDocument } {
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
-    if (
-      declaredInBandFence &&
-      !supportsTransactions &&
-      specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR
-    ) {
-      throw standaloneFenceError();
-    }
+    const {
+      dynamicWorkflowCode: _dynamicWorkflowCode,
+      dynamicWorkflowCodeRef: _dynamicWorkflowCodeRef,
+      startHook: _requested,
+      ...eventData
+    } = data.eventData;
     const run = {
-      runId: effectiveRunId,
+      runId,
       deploymentId: eventData.deploymentId,
       workflowName: eventData.workflowName,
       status: 'pending',
@@ -855,26 +862,153 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
       executionContext: eventData.executionContext,
       input: eventData.input,
       attributes: eventData.attributes ?? {},
+      ...(startHook && { startHook }),
       createdAt: now,
       updatedAt: now,
     } as WorkflowRun;
-    const {
-      dynamicWorkflowCode: _dynamicWorkflowCode,
-      dynamicWorkflowCodeRef: _dynamicWorkflowCodeRef,
-      ...storedEventData
-    } = eventData;
     const eventDoc = stripUndefined({
-      runId: effectiveRunId,
+      runId,
       eventId: slotToEventId(FIRST_EVENT_SLOT),
       eventType: 'run_created',
       correlationId: data.correlationId,
-      eventData: storedEventData,
+      eventData: startHook ? { ...eventData, startHook } : eventData,
       specVersion,
       seqInBand: isFencedRunModel(runModel(specVersion))
         ? IN_BAND_SEQ_AT_RUN_CREATION
         : undefined,
       createdAt: now,
     }) as EventDocument;
+    return { run, eventDoc };
+  }
+
+  type Admission =
+    | { kind: 'existing' }
+    | { kind: 'reject'; error: Error }
+    | { kind: 'accept'; run: WorkflowRun; event: Event };
+
+  async function admitStartHook(
+    runId: string,
+    path: 'run_created' | 'run_started',
+    data: RunCreatedRequest,
+    startHook: StartHook
+  ): Promise<{ run: WorkflowRun; event: Event; allocated: 0 | 1 }> {
+    if (!supportsTransactions) {
+      throw new WorkflowWorldError(
+        'Start Hooks need a MongoDB replica set or sharded cluster, where admission is one transaction',
+        { status: 503, code: START_HOOK_ADMISSION_DISABLED, reason: 'disabled' }
+      );
+    }
+    const { token } = startHook;
+    for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
+      const now = new Date();
+      let admission: Admission;
+      try {
+        admission = await atomically(async (session): Promise<Admission> => {
+          const recorded = await startHookDecisionsCollection.findOne(
+            { runId },
+            { projection: { _id: 0, outcome: 1, token: 1, conflictingRunId: 1 }, session }
+          );
+          const run = await runsCollection.findOne({ runId }, { projection: { _id: 1 }, session });
+          const holder = await hooksCollection.findOne(
+            { token, ...holdingToken(now) },
+            { projection: { _id: 0, runId: 1, hookId: 1 }, session }
+          );
+          const verdict = decideStartHookAdmission({
+            path,
+            runId,
+            startHook,
+            now: now.getTime(),
+            retentionLimitMs,
+            state: { recorded, runExists: run !== null, holder },
+          });
+          if (verdict.kind === 'existing') return verdict;
+          const decision = {
+            runId,
+            ...verdict.decision,
+            expireAt: new Date(startHookDecisionExpiresAt(runId)),
+          } as StartHookDecisionDocument;
+          if (verdict.kind === 'reject') {
+            // Written, not only read, so the holder's end or takeover
+            // write-conflicts with this refusal instead of committing past it.
+            await hooksCollection.updateOne(
+              { hookId: holder!.hookId },
+              { $inc: { receiveWrites: 1 } },
+              { session }
+            );
+            await startHookDecisionsCollection.insertOne(decision, { session });
+            return { kind: 'reject', error: verdict.error };
+          }
+          // A retained hook whose retention ran out still occupies the unique
+          // token index until this, or the TTL monitor, deletes it.
+          await hooksCollection.deleteOne({ token, releaseAt: { $lte: now } }, { session });
+          await startHookDecisionsCollection.insertOne(decision, { session });
+          const created = newRun(runId, data, now, verdict.echo);
+          await runsCollection.insertOne(stripUndefined(created.run) as WorkflowRunDocument, { session });
+          const hook: Hook = {
+            ...verdict.hook,
+            ownerId: 'mongodb-owner',
+            projectId: 'mongodb-project',
+            environment: 'development',
+            createdAt: now,
+            specVersion: created.run.specVersion,
+          };
+          await hooksCollection.insertOne(stripUndefined(hook) as HookDocument, { session });
+          await eventsCollection.insertOne(created.eventDoc, { session });
+          return { kind: 'accept', run: created.run, event: toEvent(created.eventDoc) };
+        });
+      } catch (error) {
+        if (isMongoDuplicateKeyError(error)) continue;
+        throw error;
+      }
+      if (admission.kind === 'accept') return { ...admission, allocated: 1 };
+      if (admission.kind === 'reject') throw admission.error;
+      const [run, first] = await Promise.all([
+        getRunById(runId),
+        eventsCollection.findOne({ runId, eventId: slotToEventId(FIRST_EVENT_SLOT) }),
+      ]);
+      if (!run || !first) throw new WorkflowRunNotFoundError(runId);
+      return { run, event: toEvent(first), allocated: 0 };
+    }
+    throw new WorkflowWorldError(
+      `Could not admit run "${runId}" with its start Hook under contention`,
+      { status: 503 }
+    );
+  }
+
+  async function createRunEvent(
+    runId: string | null,
+    data: RunCreatedRequest,
+    resolveData: EventsResolveData,
+    path: 'run_created' | 'run_started' = 'run_created'
+  ): Promise<EventResult> {
+    const effectiveRunId = runId || `wrun_${generateUlid()}`;
+    const { startHook } = data.eventData;
+    // A start Hook candidate's age is judged by its admission, which refuses
+    // it with a code that stops the queued copy retrying.
+    if (runId && !startHook) {
+      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
+      if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
+    }
+    validateAttributeChanges(
+      Object.entries(data.eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+      { allowReservedAttributes: data.eventData.allowReservedAttributes === true }
+    );
+    if (startHook) {
+      const { run, event, allocated } = await admitStartHook(effectiveRunId, path, data, startHook);
+      return {
+        event: filterEvent(event, resolveData),
+        run: filterRun(run, entityResolveData(resolveData)),
+        allocated,
+      };
+    }
+    const { run, eventDoc } = newRun(effectiveRunId, data, new Date());
+    if (
+      declaredInBandFence &&
+      !supportsTransactions &&
+      (run.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      throw standaloneFenceError();
+    }
     try {
       await atomically(async (session) => {
         await runsCollection.insertOne(stripUndefined(run) as WorkflowRunDocument, { session });
@@ -1211,17 +1345,18 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
     const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
     let currentRun = await getRunById(runId);
 
-    // Resilient start: a run_started for a run whose run_created never landed
-    // carries what it takes to create the run here. Create and start in one
-    // transaction so a 412 cannot leave run_created behind. A standalone
-    // server has no transaction, so an in-band start is refused before any
-    // write; an unfenced start still undoes a partial insert.
+    // Without a start Hook, create and start share one transaction so a 412
+    // cannot leave run_created behind. Start Hook admission is final on its own.
+    // A standalone server has no transaction, so an in-band start is refused
+    // before any write; an unfenced start still undoes a partial insert.
     if (data.eventType === 'run_started' && !currentRun && data.eventData) {
       const startData = data.eventData;
       if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
         const refusal = resilientStartRefusal(runId, specVersion, fence);
         if (refusal) throw refusal;
-        const validationError = validateUlidTimestamp(runId, 'wrun_');
+        // A start Hook candidate's age is judged by its admission, which
+        // refuses it with a code that stops the queued copy retrying.
+        const validationError = !startData.startHook && validateUlidTimestamp(runId, 'wrun_');
         if (validationError) throw new WorkflowWorldError(validationError, { status: 400 });
         validateAttributeChanges(
           Object.entries(startData.attributes ?? {}).map(([key, value]) => ({ key, value })),
@@ -1246,107 +1381,121 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
           allowReservedAttributes: startData.allowReservedAttributes,
           encryptionPublicKey: startData.encryptionPublicKey,
         };
-        const run = {
-          runId,
-          deploymentId: startData.deploymentId,
-          workflowName: startData.workflowName,
-          status: 'running',
-          specVersion,
-          executionContext: startData.executionContext,
-          input: startData.input,
-          attributes: startData.attributes ?? {},
-          createdAt: now,
-          updatedAt: at,
-          startedAt: at,
-        } as WorkflowRun;
-        const createdDoc = stripUndefined({
-          runId,
-          eventId: slotToEventId(FIRST_EVENT_SLOT),
-          eventType: 'run_created',
-          eventData: createdEventData,
-          specVersion,
-          seqInBand: fenced ? IN_BAND_SEQ_AT_RUN_CREATION : undefined,
-          createdAt: at,
-        }) as EventDocument;
-        const startedDoc = stripUndefined({
-          runId,
-          eventId: slotToEventId(FIRST_EVENT_SLOT + 1),
-          eventType: 'run_started',
-          specVersion,
-          seqInBand: fenced
-            ? IN_BAND_SEQ_AT_RUN_CREATION + (fence9.kind === 'in-band' ? 1 : 0)
-            : undefined,
-          createdAt: at,
-        }) as EventDocument;
-        const runDoc = stripUndefined({ ...run }) as WorkflowRunDocument;
+        if (startData.startHook) {
+          await createRunEvent(
+            runId,
+            {
+              eventType: 'run_created',
+              specVersion,
+              eventData: { ...createdEventData, startHook: startData.startHook },
+            },
+            resolveData,
+            'run_started'
+          );
+          currentRun = await getRunById(runId);
+        } else {
+          const run = {
+            runId,
+            deploymentId: startData.deploymentId,
+            workflowName: startData.workflowName,
+            status: 'running',
+            specVersion,
+            executionContext: startData.executionContext,
+            input: startData.input,
+            attributes: startData.attributes ?? {},
+            createdAt: now,
+            updatedAt: at,
+            startedAt: at,
+          } as WorkflowRun;
+          const createdDoc = stripUndefined({
+            runId,
+            eventId: slotToEventId(FIRST_EVENT_SLOT),
+            eventType: 'run_created',
+            eventData: createdEventData,
+            specVersion,
+            seqInBand: fenced ? IN_BAND_SEQ_AT_RUN_CREATION : undefined,
+            createdAt: at,
+          }) as EventDocument;
+          const startedDoc = stripUndefined({
+            runId,
+            eventId: slotToEventId(FIRST_EVENT_SLOT + 1),
+            eventType: 'run_started',
+            specVersion,
+            seqInBand: fenced
+              ? IN_BAND_SEQ_AT_RUN_CREATION + (fence9.kind === 'in-band' ? 1 : 0)
+              : undefined,
+            createdAt: at,
+          }) as EventDocument;
+          const runDoc = stripUndefined({ ...run }) as WorkflowRunDocument;
 
-        const assertOpen = async (session?: ClientSession): Promise<void> => {
-          const existing = await runsCollection.findOne({ runId }, { session });
-          if (existing) throw new ResilientLostRace();
-          if (fence9.kind !== 'in-band') return;
-          const tail = await readTail(runId, session);
-          const hasEvents = tail.slot !== null && tail.slot >= FIRST_EVENT_SLOT;
-          const currentIb = hasEvents ? tail.seqInBand : IN_BAND_SEQ_AT_RUN_CREATION;
-          if (currentIb !== fence9.expectedSeqInBand) {
-            throw supersededError(runId, fence9.expectedSeqInBand, {
-              seq: hasEvents ? (tail.slot as number) : 0,
-              seqInBand: currentIb,
-            });
-          }
-        };
-
-        try {
-          if (supportsTransactions) {
-            await atomically(async (session) => {
-              await assertOpen(session);
-              // Fresh copies: withTransaction may run the callback again, and
-              // insertOne stamps `_id` onto the document it is given.
-              await runsCollection.insertOne(stripUndefined({ ...run }) as WorkflowRunDocument, {
-                session,
+          const assertOpen = async (session?: ClientSession): Promise<void> => {
+            const existing = await runsCollection.findOne({ runId }, { session });
+            if (existing) throw new ResilientLostRace();
+            if (fence9.kind !== 'in-band') return;
+            const tail = await readTail(runId, session);
+            const hasEvents = tail.slot !== null && tail.slot >= FIRST_EVENT_SLOT;
+            const currentIb = hasEvents ? tail.seqInBand : IN_BAND_SEQ_AT_RUN_CREATION;
+            if (currentIb !== fence9.expectedSeqInBand) {
+              throw supersededError(runId, fence9.expectedSeqInBand, {
+                seq: hasEvents ? (tail.slot as number) : 0,
+                seqInBand: currentIb,
               });
-              await eventsCollection.insertOne(stripUndefined({ ...createdDoc }), { session });
-              await eventsCollection.insertOne(stripUndefined({ ...startedDoc }), { session });
-            });
-          } else {
-            let runInserted = false;
-            let createdInserted = false;
-            try {
-              await assertOpen();
-              await runsCollection.insertOne(runDoc);
-              runInserted = true;
-              await eventsCollection.insertOne(createdDoc);
-              createdInserted = true;
-              await eventsCollection.insertOne(startedDoc);
-            } catch (error) {
-              if (runInserted) {
-                if (createdInserted) {
-                  await eventsCollection.deleteOne({ runId, eventId: createdDoc.eventId });
+            }
+          };
+
+          try {
+            if (supportsTransactions) {
+              await atomically(async (session) => {
+                await assertOpen(session);
+                // Fresh copies: withTransaction may run the callback again, and
+                // insertOne stamps `_id` onto the document it is given.
+                await runsCollection.insertOne(stripUndefined({ ...run }) as WorkflowRunDocument, {
+                  session,
+                });
+                await eventsCollection.insertOne(stripUndefined({ ...createdDoc }), { session });
+                await eventsCollection.insertOne(stripUndefined({ ...startedDoc }), { session });
+              });
+            } else {
+              let runInserted = false;
+              let createdInserted = false;
+              try {
+                await assertOpen();
+                await runsCollection.insertOne(runDoc);
+                runInserted = true;
+                await eventsCollection.insertOne(createdDoc);
+                createdInserted = true;
+                await eventsCollection.insertOne(startedDoc);
+              } catch (error) {
+                if (runInserted) {
+                  if (createdInserted) {
+                    await eventsCollection.deleteOne({ runId, eventId: createdDoc.eventId });
+                  }
+                  await runsCollection.deleteOne({ runId });
                 }
-                await runsCollection.deleteOne({ runId });
+                throw error;
               }
+            }
+            const event = toEvent(startedDoc);
+            const skipped = await reportSkipped(
+              runId,
+              event.eventId,
+              params?.eventCount,
+              resolveData
+            );
+            // Creation is synthesized for the missing run; allocated counts only
+            // the run_started this request appended (matches starter).
+            return {
+              event: filterEvent(event, resolveData),
+              run: filterRun(run, entityRD),
+              allocated: 1,
+              ...(skipped ?? {}),
+            } as EventResult;
+          } catch (error) {
+            if (!(error instanceof ResilientLostRace) && !isMongoDuplicateKeyError(error)) {
               throw error;
             }
+            currentRun = await getRunById(runId);
           }
-          const event = toEvent(startedDoc);
-          const skipped = await reportSkipped(
-            runId,
-            event.eventId,
-            params?.eventCount,
-            resolveData
-          );
-          // Creation is synthesized for the missing run; allocated counts only
-          // the run_started this request appended (matches starter).
-          return {
-            event: filterEvent(event, resolveData),
-            run: filterRun(run, entityRD),
-            allocated: 1,
-            ...(skipped ?? {}),
-          } as EventResult;
-        } catch (error) {
-          if (!(error instanceof ResilientLostRace) && !isMongoDuplicateKeyError(error)) {
-            throw error;
-          }
-          currentRun = await getRunById(runId);
         }
       }
     }
@@ -1864,6 +2013,7 @@ export async function createStorage(config: MongoStorageConfig & StorageOptions 
       // =======================================================================
       case 'hook_created': {
         const hookId = data.correlationId;
+        refuseStartHookCreate(runId, hookId);
         const { token } = data.eventData;
         if (data.eventData.force === true && declaredInBandFence && !supportsTransactions) {
           throw standaloneFenceError();

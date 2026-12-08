@@ -48,6 +48,7 @@ export type Op =
   | { o: 'zrem'; k: string; m: string }
   | { o: 'sadd'; k: string; m: string }
   | { o: 'srem'; k: string; m: string }
+  | { o: 'pexpireat'; k: string; atMs: number }
   /**
    * Releases every hook the run holds, with its token claim. A hook whose
    * `retainUntilMs` is still ahead is kept until then by PEXPIREAT on its
@@ -165,6 +166,8 @@ local function runOps(ops)
       redis.call('SADD', op.k, op.m)
     elseif op.o == 'srem' then
       redis.call('SREM', op.k, op.m)
+    elseif op.o == 'pexpireat' then
+      redis.call('PEXPIREAT', op.k, op.atMs)
     elseif op.o == 'drop_hooks' then
       -- The server clock decides when a retained hook is released, since the
       -- server is what expires its keys.

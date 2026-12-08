@@ -37,6 +37,7 @@ import type {
   ListWorkflowRunsParams,
   PaginatedResponse,
   ResolveData,
+  StartHook,
   Step,
   Storage,
   Wait,
@@ -90,6 +91,14 @@ import {
   lostRoundBackoff,
   type TokenHolder,
 } from './hook-claim.js';
+import {
+  decideStartHookAdmission,
+  hookRetentionLimitMs,
+  refuseStartHookCreate,
+  startHookDecisionExpiresAt,
+  type StartHookDecision,
+  type StartHookEcho,
+} from './start-hook.js';
 import { debug, generateUlid } from './utils.js';
 
 
@@ -116,6 +125,13 @@ const HOLDS_TOKEN_SQL = '(release_at IS NULL OR release_at > ?)';
 
 /** A token's holder as read, with the `release_at` the takeover write checks again. */
 type StoredTokenHolder = TokenHolder & { releaseAt: string | null };
+
+const DECISION_GC_BATCH = 100;
+
+type RunInput = Omit<
+  Extract<AnyEventRequest, { eventType: 'run_created' }>['eventData'],
+  'dynamicWorkflowCode' | 'dynamicWorkflowCodeRef'
+>;
 
 // =============================================================================
 // Encoding helpers
@@ -196,6 +212,7 @@ function rowToRun(row: Row): WorkflowRun {
     errorCode: (row.error_code as string | null) ?? undefined,
     executionContext: decodeCbor(row.execution_context),
     attributes: decodeCbor<Record<string, string>>(row.attributes) ?? {},
+    ...(row.start_hook != null && { startHook: decodeCbor<StartHookEcho>(row.start_hook) }),
     startedAt: toDate(row.started_at),
     completedAt: toDate(row.completed_at),
     expiredAt: toDate(row.expired_at),
@@ -323,6 +340,32 @@ function isRateTatMoved(error: unknown): boolean {
   return String((error as { message?: unknown })?.message ?? '').includes('rate_tat_moved');
 }
 
+function insertRunStatement(
+  runId: string,
+  input: RunInput,
+  specVersion: number,
+  nowStr: string,
+  opts: { orIgnore?: boolean; onlyIfPreviousWrote?: boolean; startHook?: StartHookEcho } = {}
+): InStatement {
+  return {
+    sql: `INSERT ${opts.orIgnore ? 'OR IGNORE ' : ''}INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, start_hook, spec_version, created_at, updated_at)
+          SELECT ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ? ${opts.onlyIfPreviousWrote ? 'WHERE changes() > 0' : ''}
+          RETURNING *`,
+    args: [
+      runId,
+      input.deploymentId,
+      input.workflowName,
+      encodeCbor(input.input),
+      encodeCbor(input.executionContext),
+      encodeCbor(input.attributes ?? {}),
+      opts.startHook ? encodeCbor(opts.startHook) : null,
+      specVersion,
+      nowStr,
+      nowStr,
+    ],
+  };
+}
+
 function isUniqueViolation(error: unknown): boolean {
   if (isTripwire(error)) return false;
   const message = String((error as { message?: unknown })?.message ?? '');
@@ -348,6 +391,7 @@ export interface StorageConfig {
 
 export function createStorage(config: StorageConfig): Storage {
   const { client } = config;
+  const retentionLimitMs = hookRetentionLimitMs(process.env.WORKFLOW_TURSO_HOOK_RETENTION_LIMIT_DAYS);
 
   async function getRunRow(runId: string): Promise<Row | undefined> {
     const result = await client.execute({
@@ -645,6 +689,151 @@ export function createStorage(config: StorageConfig): Storage {
       return run;
     }
     throw new WorkflowWorldError(`Could not purge run "${runId}" under contention`, { status: 503 });
+  }
+
+  /**
+   * libSQL runs a write batch as `BEGIN IMMEDIATE`, so no other writer on the
+   * file can move a premise between the decision insert's re-check and the commit.
+   */
+  async function admitStartHook(
+    runId: string,
+    path: 'run_created' | 'run_started',
+    { startHook, ...runInput }: RunInput & { startHook: StartHook },
+    specVersion: number,
+    correlationId: string | undefined
+  ): Promise<{ run: WorkflowRun; event: Event; allocated: 0 | 1 }> {
+    const { token } = startHook;
+    const expiresAt = startHookDecisionExpiresAt(runId);
+    const fencedAtCreation = isFencedRunModel(runModel(specVersion));
+    for (let attempt = 0; attempt < HOOK_CLAIM_MAX_ATTEMPTS; attempt++) {
+      const at = new Date();
+      const atStr = at.toISOString();
+      const read = await client.execute({
+        sql: `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE run_id = ?) AS run_exists,
+                d.token, d.outcome, d.conflicting_run_id
+              FROM (SELECT 1) LEFT JOIN workflow_start_hook_decisions d ON d.run_id = ?`,
+        args: [runId, runId],
+      });
+      const row = read.rows[0];
+      const recorded: StartHookDecision | null =
+        row.outcome === 'accepted'
+          ? { outcome: 'accepted', token: String(row.token) }
+          : row.outcome === 'rejected'
+            ? {
+                outcome: 'rejected',
+                token: String(row.token),
+                conflictingRunId: String(row.conflicting_run_id),
+              }
+            : null;
+      const verdict = decideStartHookAdmission({
+        path,
+        runId,
+        startHook,
+        now: at.getTime(),
+        retentionLimitMs,
+        state: {
+          recorded,
+          runExists: Boolean(Number(row.run_exists)),
+          holder: await readTokenHolder(token, at),
+        },
+      });
+
+      if (verdict.kind === 'existing') {
+        const [runRow, eventRow] = await Promise.all([
+          getRunRow(runId),
+          getEventRow(runId, slotToEventId(FIRST_EVENT_SLOT)),
+        ]);
+        if (!runRow || !eventRow) throw new WorkflowRunNotFoundError(runId);
+        return { run: rowToRun(runRow), event: rowToEvent(eventRow), allocated: 0 };
+      }
+
+      const noDecisionNoRun = `NOT EXISTS (SELECT 1 FROM workflow_start_hook_decisions WHERE run_id = ?)
+              AND NOT EXISTS (SELECT 1 FROM workflow_runs WHERE run_id = ?)`;
+      const collectExpired: InStatement = {
+        sql: `DELETE FROM workflow_start_hook_decisions WHERE run_id IN
+                (SELECT run_id FROM workflow_start_hook_decisions WHERE expires_at < ? LIMIT ${DECISION_GC_BATCH})`,
+        args: [at.getTime()],
+      };
+
+      try {
+        if (verdict.kind === 'reject') {
+          const { conflictingRunId } = verdict.decision;
+          const [recordedRefusal] = await writeBatch([
+            {
+              sql: `INSERT INTO workflow_start_hook_decisions (run_id, token, outcome, conflicting_run_id, expires_at)
+                    SELECT ?, ?, 'rejected', ?, ?
+                    WHERE ${noDecisionNoRun}
+                      AND EXISTS (SELECT 1 FROM workflow_hooks
+                                  WHERE token = ? AND run_id = ? AND ${HOLDS_TOKEN_SQL})
+                    RETURNING run_id`,
+              args: [runId, token, conflictingRunId, expiresAt, runId, runId, token, conflictingRunId, atStr],
+            },
+            collectExpired,
+          ]);
+          if (recordedRefusal.rows.length > 0) throw verdict.error;
+        } else {
+          const results = await writeBatch([
+            {
+              sql: 'DELETE FROM workflow_hooks WHERE token = ? AND release_at <= ?',
+              args: [token, atStr],
+            },
+            {
+              sql: `INSERT INTO workflow_start_hook_decisions (run_id, token, outcome, expires_at)
+                    SELECT ?, ?, 'accepted', ?
+                    WHERE ${noDecisionNoRun}
+                      AND NOT EXISTS (SELECT 1 FROM workflow_hooks WHERE token = ?)`,
+              args: [runId, token, expiresAt, runId, runId, token],
+            },
+            insertRunStatement(runId, runInput, specVersion, atStr, {
+              onlyIfPreviousWrote: true,
+              startHook: verdict.echo,
+            }),
+            {
+              sql: `INSERT INTO workflow_hooks (hook_id, run_id, token, metadata, owner_id, project_id, environment, spec_version, is_webhook, is_system, token_retention_until, created_at, updated_at)
+                    SELECT ?, ?, ?, ?, 'turso-owner', 'turso-project', 'development', ?, 0, 0, ?, ?, ?
+                    WHERE changes() > 0`,
+              args: [
+                verdict.hook.hookId,
+                runId,
+                token,
+                encodeCbor(verdict.hook.metadata),
+                specVersion,
+                toIso(verdict.hook.tokenRetentionUntil),
+                atStr,
+                atStr,
+              ],
+            },
+            appendEventStatement({
+              runId,
+              eventId: slotToEventId(FIRST_EVENT_SLOT),
+              eventType: 'run_created',
+              correlationId,
+              payload: { eventData: { ...runInput, startHook: verdict.echo } },
+              specVersion,
+              createdAt: atStr,
+              inBand: false,
+              inBandAtCreation: fencedAtCreation ? true : undefined,
+              fencedRun: fencedAtCreation,
+              guard: 'changed',
+            }),
+            collectExpired,
+          ]);
+          const runRow = results[2].rows[0];
+          const eventRow = results[4].rows[0];
+          if (runRow && eventRow) {
+            return { run: rowToRun(runRow), event: rowToEvent(eventRow), allocated: 1 };
+          }
+        }
+      } catch (error) {
+        if (!isUniqueViolation(error)) throw error;
+      }
+      debug('start Hook admission lost a race; deciding again', { runId, token, attempt });
+      await lostRoundBackoff(attempt);
+    }
+    throw new WorkflowWorldError(
+      `Could not admit run "${runId}" with start Hook token "${token}" under contention`,
+      { status: 503 }
+    );
   }
 
   /**
@@ -1032,7 +1221,9 @@ export function createStorage(config: StorageConfig): Storage {
     // =========================================================================
     if (data.eventType === 'run_created') {
       const effectiveRunId = runId || `wrun_${generateUlid()}`;
-      if (runId) {
+      // A start Hook candidate's age is judged by its admission, which
+      // refuses it with a code that stops the queued copy retrying.
+      if (runId && !data.eventData.startHook) {
         const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
         if (validationError) {
           throw new WorkflowWorldError(validationError, { status: 400 });
@@ -1049,25 +1240,20 @@ export function createStorage(config: StorageConfig): Storage {
         ...storedEventData
       } = eventData;
       const fencedAtCreation = isFencedRunModel(runModel(specVersion));
+      if (storedEventData.startHook) {
+        const { run, event, allocated } = await admitStartHook(
+          effectiveRunId,
+          'run_created',
+          { ...storedEventData, startHook: storedEventData.startHook },
+          specVersion,
+          data.correlationId
+        );
+        return { event: filterEvent(event, resolveData), run: filterRun(run, entityRD), allocated };
+      }
       let results: ResultSet[];
       try {
         results = await writeBatch([
-          {
-            sql: `INSERT INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, spec_version, created_at, updated_at)
-                  VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
-                  RETURNING *`,
-            args: [
-              effectiveRunId,
-              eventData.deploymentId,
-              eventData.workflowName,
-              encodeCbor(eventData.input),
-              encodeCbor(eventData.executionContext),
-              encodeCbor(eventData.attributes ?? {}),
-              specVersion,
-              nowStr,
-              nowStr,
-            ],
-          },
+          insertRunStatement(effectiveRunId, storedEventData, specVersion, nowStr),
           appendEventStatement({
             runId: effectiveRunId,
             eventId: slotToEventId(FIRST_EVENT_SLOT),
@@ -1118,9 +1304,8 @@ export function createStorage(config: StorageConfig): Storage {
       async () => {
         let runRow = await getRunRow(runId);
 
-        // Resilient start: a run_started for a run whose run_created never
-        // landed carries what it takes to create the run here. Create and
-        // start in one fenced batch so a 412 cannot leave run_created behind.
+        // Without a start Hook, create and start share one fenced batch so a 412
+        // cannot leave run_created behind. Start Hook admission is final on its own.
         if (data.eventType === 'run_started' && !runRow && data.eventData) {
           const startData = data.eventData;
           if (startData.deploymentId && startData.workflowName && startData.input !== undefined) {
@@ -1134,100 +1319,95 @@ export function createStorage(config: StorageConfig): Storage {
             if (requiresNewerWorld(specVersion)) {
               throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
             }
-            const fencedAtCreation = isFencedRunModel(model);
-            const fence9 = fenceFor(model, fence);
-            const at = eventTime(fence9, params, now);
-            const atStr = at.toISOString();
-            const batchFence = fence9.kind === 'in-band' ? { runId, fence: fence9 } : undefined;
-            const createdPayload = {
-              eventData: {
-                deploymentId: startData.deploymentId,
-                workflowName: startData.workflowName,
-                input: startData.input,
-                executionContext: startData.executionContext,
-                attributes: startData.attributes,
-                allowReservedAttributes: startData.allowReservedAttributes,
-                encryptionPublicKey: startData.encryptionPublicKey,
-              },
+            const runInput: RunInput = {
+              deploymentId: startData.deploymentId,
+              workflowName: startData.workflowName,
+              input: startData.input,
+              executionContext: startData.executionContext,
+              attributes: startData.attributes,
+              allowReservedAttributes: startData.allowReservedAttributes,
+              encryptionPublicKey: startData.encryptionPublicKey,
             };
-            const results = await writeBatch(
-              [
-                {
-                  sql: `INSERT OR IGNORE INTO workflow_runs (run_id, deployment_id, workflow_name, status, input, execution_context, attributes, spec_version, created_at, updated_at)
-                        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
-                  args: [
+            if (startData.startHook) {
+              await admitStartHook(
+                runId,
+                'run_started',
+                { ...runInput, startHook: startData.startHook },
+                specVersion,
+                undefined
+              );
+              runRow = await getRunRow(runId);
+            } else {
+              const fencedAtCreation = isFencedRunModel(model);
+              const fence9 = fenceFor(model, fence);
+              const at = eventTime(fence9, params, now);
+              const atStr = at.toISOString();
+              const batchFence = fence9.kind === 'in-band' ? { runId, fence: fence9 } : undefined;
+              const results = await writeBatch(
+                [
+                  insertRunStatement(runId, runInput, specVersion, nowStr, { orIgnore: true }),
+                  appendEventStatement({
                     runId,
-                    startData.deploymentId,
-                    startData.workflowName,
-                    encodeCbor(startData.input),
-                    encodeCbor(startData.executionContext),
-                    encodeCbor(startData.attributes ?? {}),
+                    eventId: slotToEventId(FIRST_EVENT_SLOT),
+                    eventType: 'run_created',
+                    payload: { eventData: runInput },
                     specVersion,
-                    nowStr,
-                    nowStr,
-                  ],
-                },
-                appendEventStatement({
-                  runId,
-                  eventId: slotToEventId(FIRST_EVENT_SLOT),
-                  eventType: 'run_created',
-                  payload: createdPayload,
-                  specVersion,
-                  createdAt: atStr,
-                  inBand: false,
-                  inBandAtCreation: fencedAtCreation ? true : undefined,
-                  fencedRun: fencedAtCreation,
-                  guard: 'changed',
-                }),
-                {
-                  sql: `UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-                        WHERE run_id = ? AND status = 'pending'`,
-                  args: [atStr, atStr, runId],
-                },
-                appendEventStatement({
-                  runId,
-                  eventType: 'run_started',
-                  payload: { eventData: undefined },
-                  specVersion,
-                  createdAt: atStr,
-                  inBand: fence9.kind === 'in-band',
-                  fencedRun: fencedAtCreation,
-                  guard: 'changed',
-                }),
-              ],
-              batchFence
-            );
-            const run = rowToRun((await getRunRow(runId))!);
-            const startedRow = results[3]?.rows[0];
-            if (!startedRow) {
-              // Lost the create/start race: another writer finished first.
-              if (isTerminalWorkflowRunStatus(run.status)) {
-                throw new RunExpiredError(
-                  `Workflow run "${runId}" is already in terminal state "${run.status}"`,
-                  runId,
-                  run.status
-                );
+                    createdAt: atStr,
+                    inBand: false,
+                    inBandAtCreation: fencedAtCreation ? true : undefined,
+                    fencedRun: fencedAtCreation,
+                    guard: 'changed',
+                  }),
+                  {
+                    sql: `UPDATE workflow_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
+                          WHERE run_id = ? AND status = 'pending'`,
+                    args: [atStr, atStr, runId],
+                  },
+                  appendEventStatement({
+                    runId,
+                    eventType: 'run_started',
+                    payload: { eventData: undefined },
+                    specVersion,
+                    createdAt: atStr,
+                    inBand: fence9.kind === 'in-band',
+                    fencedRun: fencedAtCreation,
+                    guard: 'changed',
+                  }),
+                ],
+                batchFence
+              );
+              const run = rowToRun((await getRunRow(runId))!);
+              const startedRow = results[3]?.rows[0];
+              if (!startedRow) {
+                // Lost the create/start race: another writer finished first.
+                if (isTerminalWorkflowRunStatus(run.status)) {
+                  throw new RunExpiredError(
+                    `Workflow run "${runId}" is already in terminal state "${run.status}"`,
+                    runId,
+                    run.status
+                  );
+                }
+                return {
+                  run: filterRun(run, entityResolveData(resolveData)),
+                  allocated: 0,
+                } as EventResult;
               }
+              const event = rowToEvent(startedRow);
+              const skipped = await reportSkipped(
+                runId,
+                event.eventId,
+                params?.eventCount,
+                resolveData
+              );
+              // Creation is synthesized for the missing run; allocated counts
+              // only the run_started this request appended (matches starter).
               return {
+                event: filterEvent(event, resolveData),
                 run: filterRun(run, entityResolveData(resolveData)),
-                allocated: 0,
+                allocated: 1,
+                ...(skipped ?? {}),
               } as EventResult;
             }
-            const event = rowToEvent(startedRow);
-            const skipped = await reportSkipped(
-              runId,
-              event.eventId,
-              params?.eventCount,
-              resolveData
-            );
-            // Creation is synthesized for the missing run; allocated counts
-            // only the run_started this request appended (matches starter).
-            return {
-              event: filterEvent(event, resolveData),
-              run: filterRun(run, entityResolveData(resolveData)),
-              allocated: 1,
-              ...(skipped ?? {}),
-            } as EventResult;
           }
         }
 
@@ -1779,6 +1959,7 @@ export function createStorage(config: StorageConfig): Storage {
       // =======================================================================
       case 'hook_created': {
         const hookId = data.correlationId;
+        refuseStartHookCreate(runId, hookId);
         const { token } = data.eventData;
         const force = data.eventData.force === true;
         // A replay whose hook another run has since taken over must not take

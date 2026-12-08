@@ -237,6 +237,7 @@ export function createWorld(config: RedisWorldConfig = {}): World {
     rateLimits: true,
     hookRetention: { active: true },
     hookForceClaim: true,
+    atomicStartHook: { active: true },
   } as const;
 
   return {

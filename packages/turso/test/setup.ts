@@ -21,6 +21,7 @@ const extendedTestDbPath = join(__dirname, '..', 'test-extended.db');
 const migrationsPath = join(__dirname, '..', 'src', 'drizzle', 'migrations');
 
 let extendedClient: Client | undefined;
+const secondClients: Client[] = [];
 
 /**
  * Runs Drizzle migrations on a database client.
@@ -55,6 +56,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   try {
+    for (const client of secondClients.splice(0)) client.close();
     if (extendedClient) {
       extendedClient.close();
       extendedClient = undefined;
@@ -88,6 +90,15 @@ export async function createStorage() {
   const client = await getExtendedClient();
   const storage = mod.createStorage({ client });
   return { storage };
+}
+
+export async function createSecondStorage() {
+  await getExtendedClient();
+  const mod = await import(join(__dirname, '..', 'dist', 'storage.js'));
+  const client = createClient({ url: `file:${extendedTestDbPath}` });
+  await client.execute('PRAGMA busy_timeout = 5000');
+  secondClients.push(client);
+  return { storage: mod.createStorage({ client }) };
 }
 
 export async function setRunSpecVersion(runId: string, specVersion: number) {
