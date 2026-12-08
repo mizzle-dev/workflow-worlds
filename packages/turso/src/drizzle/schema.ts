@@ -18,6 +18,7 @@ import {
 } from 'drizzle-orm/sqlite-core';
 import { encode, decode } from 'cbor-x';
 import { sql } from 'drizzle-orm';
+import type { HookClaimedFrom } from '@workflow/world';
 
 /**
  * Custom CBOR column type for Drizzle.
@@ -214,6 +215,10 @@ export const hooks = sqliteTable(
     specVersion: integer('spec_version'),
     isWebhook: integer('is_webhook', { mode: 'boolean' }),
     isSystem: integer('is_system', { mode: 'boolean' }),
+    tokenRetentionUntil: text('token_retention_until'),
+    claimedFrom: Cbor<HookClaimedFrom>()('claimed_from'),
+    // Set by the terminal sweep on a hook it retains; unset while the run is alive.
+    releaseAt: text('release_at'),
     ownerId: text('owner_id').notNull(),
     projectId: text('project_id').notNull(),
     environment: text('environment').notNull(),

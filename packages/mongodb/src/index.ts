@@ -86,10 +86,16 @@ export function createWorld(config: MongoDBWorldConfig = {}): World {
       : true);
 
   const inBandFence = declaresInBandFence(config, mongoUri);
-  // Rate limit writes are in-band, so they need the fence too.
+  // Rate limits and force claim both need multi-document transactions (a replica set or sharded cluster).
   const capabilities = inBandFence
-    ? ({ inBandFence: true, maxConcurrency: true, rateLimits: true } as const)
-    : ({ maxConcurrency: true } as const);
+    ? ({
+        inBandFence: true,
+        maxConcurrency: true,
+        rateLimits: true,
+        hookRetention: { active: true },
+        hookForceClaim: true,
+      } as const)
+    : ({ maxConcurrency: true, hookRetention: { active: true } } as const);
 
   const client = getOrCreateClient(mongoUri);
 

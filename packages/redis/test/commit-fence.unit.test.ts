@@ -797,7 +797,13 @@ describe('index.ts capabilities and mintedSpecVersion', () => {
   test('declares inBandFence, maxConcurrency and rateLimits, defaults to spec 10, respects WORKFLOW_SPEC_VERSION', () => {
     const fake = createFakeRedis();
     const prev = process.env.WORKFLOW_SPEC_VERSION;
-    const capabilities = { inBandFence: true, maxConcurrency: true, rateLimits: true };
+    const capabilities = {
+      inBandFence: true,
+      maxConcurrency: true,
+      rateLimits: true,
+      hookRetention: { active: true },
+      hookForceClaim: true,
+    };
     try {
       delete process.env.WORKFLOW_SPEC_VERSION;
       const world10 = createWorld({ client: fake.redis });

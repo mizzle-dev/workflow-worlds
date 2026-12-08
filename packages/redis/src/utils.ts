@@ -71,6 +71,7 @@ const DATE_FIELDS = new Set([
   'retryAfter',
   'scheduledFor',
   'lockedUntil',
+  'tokenRetentionUntil',
 ]);
 
 // Fields that should remain as strings even if they look like numbers

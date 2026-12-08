@@ -139,7 +139,13 @@ export function createWorld(config: RedisWorldConfig = {}): World {
 
   const storage = async (): Promise<Storage> => (await ensureInitialized()).storage;
   const streams = async () => (await ensureInitialized()).streamer.streams;
-  const capabilities = { inBandFence: true, maxConcurrency: true, rateLimits: true } as const;
+  const capabilities = {
+    inBandFence: true,
+    maxConcurrency: true,
+    rateLimits: true,
+    hookRetention: { active: true },
+    hookForceClaim: true,
+  } as const;
 
   return {
     specVersion: mintedSpecVersion(process.env, {

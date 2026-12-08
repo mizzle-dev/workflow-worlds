@@ -26,6 +26,10 @@ export type Guard =
   | { t: 'status_not_in'; k: string; v: string[] }
   | { t: 'exists'; k: string }
   | { t: 'absent'; k: string }
+  /** A string key holds exactly this value (a missing or expired key fails). */
+  | { t: 'key_eq'; k: string; v: string }
+  /** A sorted set holds exactly this many members (0 matches a missing key). */
+  | { t: 'zcard_eq'; k: string; v: number }
   /** A hash field holds exactly this value; `null` means the field is unset. */
   | { t: 'field_eq'; k: string; f: string; v: string | null }
   /** A hash field is unset or sorts at or before `v` (ISO timestamps). */
@@ -45,9 +49,11 @@ export type Op =
   | { o: 'sadd'; k: string; m: string }
   | { o: 'srem'; k: string; m: string }
   /**
-   * Deletes every hook the run holds, with its token claim, then the index.
-   * Done in the script rather than from a list read beforehand, so a hook
-   * created concurrently cannot outlive its run.
+   * Releases every hook the run holds, with its token claim. A hook whose
+   * `retainUntilMs` is still ahead is kept until then by PEXPIREAT on its
+   * hash, its token key and the index; every other hook is deleted. Done in
+   * the script rather than from a list read beforehand, so a hook created
+   * concurrently cannot outlive its run.
    */
   | { o: 'drop_hooks'; idx: string; hookPrefix: string; tokenPrefix: string }
   /** Deletes every member key `${prefix}${member}` of a set, then the set. */
@@ -119,6 +125,10 @@ local function checkGuard(g)
     return redis.call('EXISTS', g.k) == 1
   elseif g.t == 'absent' then
     return redis.call('EXISTS', g.k) == 0
+  elseif g.t == 'key_eq' then
+    return redis.call('GET', g.k) == g.v
+  elseif g.t == 'zcard_eq' then
+    return redis.call('ZCARD', g.k) == g.v
   elseif g.t == 'field_eq' then
     local value = redis.call('HGET', g.k, g.f)
     if g.v == cjson.null then
@@ -156,15 +166,28 @@ local function runOps(ops)
     elseif op.o == 'srem' then
       redis.call('SREM', op.k, op.m)
     elseif op.o == 'drop_hooks' then
+      -- The server clock decides when a retained hook is released, since the
+      -- server is what expires its keys.
+      local time = redis.call('TIME')
+      local nowMs = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+      local keepIdxUntil = 0
       for _, hookId in ipairs(redis.call('SMEMBERS', op.idx)) do
-        local token = redis.call('HGET', op.hookPrefix .. hookId, 'token')
-        if token then
-          local owner = redis.call('GET', op.tokenPrefix .. token)
-          if owner == hookId then redis.call('DEL', op.tokenPrefix .. token) end
+        local hookKey = op.hookPrefix .. hookId
+        local token = redis.call('HGET', hookKey, 'token')
+        local tokenKey = token and (op.tokenPrefix .. token)
+        local ownsToken = token and redis.call('GET', tokenKey) == hookId
+        local retainUntil = tonumber(redis.call('HGET', hookKey, 'retainUntilMs'))
+        if retainUntil and retainUntil > nowMs then
+          redis.call('PEXPIREAT', hookKey, retainUntil)
+          if ownsToken then redis.call('PEXPIREAT', tokenKey, retainUntil) end
+          if retainUntil > keepIdxUntil then keepIdxUntil = retainUntil end
+        else
+          if ownsToken then redis.call('DEL', tokenKey) end
+          redis.call('DEL', hookKey)
+          redis.call('SREM', op.idx, hookId)
         end
-        redis.call('DEL', op.hookPrefix .. hookId)
       end
-      redis.call('DEL', op.idx)
+      if keepIdxUntil > 0 then redis.call('PEXPIREAT', op.idx, keepIdxUntil) end
     elseif op.o == 'drop_set' then
       for _, member in ipairs(redis.call('SMEMBERS', op.idx)) do
         redis.call('DEL', op.prefix .. member)

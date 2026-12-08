@@ -50,6 +50,13 @@
       "when": 1796681221478,
       "tag": "0006_spec10_rate_limits",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1796686097097,
+      "tag": "0007_hook_capabilities",
+      "breakpoints": true
     }
   ]
 }
