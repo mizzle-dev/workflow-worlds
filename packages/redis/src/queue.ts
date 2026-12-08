@@ -389,8 +389,9 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'handoff') {
-          // Clear any prior auth refusals only while this worker holds BullMQ's lock.
-          await client.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
+          // Clear any prior auth refusals on BullMQ's own client so lockKey matches.
+          const queueClient = await workflowQueue.client;
+          await queueClient.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
           // BullMQ must accept the delay before we count a handoff. Incrementing
           // first let a lost lock bump handoffs even though moveToDelayed then
           // threw, so the next delivery kept the same attempt. Owner-gate the
@@ -409,17 +410,21 @@ export async function createQueue(options: {
         }
 
         if (outcome.kind === 'redeliver') {
-          await client.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
+          const queueClient = await workflowQueue.client;
+          await queueClient.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
           await job.moveToDelayed(Date.now() + outcome.delayMs, token);
           await releaseGate();
           throw new DelayedError();
         }
 
         if (authRefused) {
-          // Record the refusal while holding BullMQ's lock before delaying so a
-          // crash or fast successor after moveToDelayed cannot lose the count.
+          // Record the refusal on BullMQ's own client while holding its job lock,
+          // before delaying, so a caller-supplied client with a different DB or
+          // ioredis keyPrefix cannot miss the lock and a crash after moveToDelayed
+          // cannot lose the count.
+          const queueClient = await workflowQueue.client;
           const refusals = Number(
-            await client.eval(
+            await queueClient.eval(
               INCR_AUTH_REFUSAL_IF_LOCK_OWNER_SCRIPT,
               2,
               lockKey,
@@ -442,7 +447,8 @@ export async function createQueue(options: {
           throw new DelayedError();
         }
 
-        await client.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
+        const queueClient = await workflowQueue.client;
+        await queueClient.eval(DEL_KEY_IF_OWNER_SCRIPT, 2, lockKey, arKey, lockOwner);
         throw new Error(failureDetail || `Job ${jobId} delivery failed`);
       } catch (err) {
         if (!(err instanceof DelayedError)) {
@@ -610,16 +616,14 @@ export async function createQueue(options: {
     });
 
     const clearJobCounts = (jobId: string) => {
-      void getRedisClient()
-        .then((client) =>
-          client.del(
-            deliveryCountKey(jobId),
-            handoffCountKey(jobId),
-            authRefusalCountKey(jobId),
-            ownerKey(jobId)
-          )
-        )
-        .catch((err) => debug('Failed to clean up job counts:', err));
+      void Promise.all([
+        getRedisClient().then((client) =>
+          client.del(deliveryCountKey(jobId), handoffCountKey(jobId), ownerKey(jobId))
+        ),
+        workflowQueue.client.then((queueClient) =>
+          queueClient.del(authRefusalCountKey(jobId))
+        ),
+      ]).catch((err) => debug('Failed to clean up job counts:', err));
     };
 
     // Counts stay until BullMQ has accepted the terminal outcome. Clearing
