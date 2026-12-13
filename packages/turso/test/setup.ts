@@ -5,7 +5,8 @@
  * It manages the test database lifecycle and runs migrations.
  */
 
-import { unlinkSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createClient, type Client } from '@libsql/client';
@@ -15,9 +16,9 @@ import { beforeAll, afterAll } from 'vitest';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-// Test database file paths
-const testDbPath = join(__dirname, '..', 'test.db');
-const extendedTestDbPath = join(__dirname, '..', 'test-extended.db');
+const testDbDir = mkdtempSync(join(tmpdir(), 'turso-world-test-'));
+const testDbPath = join(testDbDir, 'test.db');
+const extendedTestDbPath = join(testDbDir, 'test-extended.db');
 const migrationsPath = join(__dirname, '..', 'src', 'drizzle', 'migrations');
 
 let extendedClient: Client | undefined;
@@ -37,14 +38,6 @@ async function runMigrations(client: Client): Promise<void> {
 }
 
 beforeAll(async () => {
-  // Clean up any existing test databases
-  if (existsSync(testDbPath)) {
-    unlinkSync(testDbPath);
-  }
-  if (existsSync(extendedTestDbPath)) {
-    unlinkSync(extendedTestDbPath);
-  }
-
   // Set environment variables for the standard test
   process.env.WORKFLOW_TURSO_DATABASE_URL = `file:${testDbPath}`;
 
@@ -61,12 +54,7 @@ afterAll(async () => {
       extendedClient.close();
       extendedClient = undefined;
     }
-    if (existsSync(testDbPath)) {
-      unlinkSync(testDbPath);
-    }
-    if (existsSync(extendedTestDbPath)) {
-      unlinkSync(extendedTestDbPath);
-    }
+    rmSync(testDbDir, { recursive: true, force: true });
   } catch {
     // Ignore cleanup errors
   }
