@@ -183,7 +183,7 @@ jobs:
         run: CI=true bash scripts/resolve-symlinks.sh workbench/${{ env.APP_NAME }}
 
       - name: Checkout scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: .worlds
           sparse-checkout: scripts
@@ -301,7 +301,7 @@ jobs:
         run: CI=true bash scripts/resolve-symlinks.sh workbench/${{ env.APP_NAME }}
 
       - name: Checkout scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: .worlds
           sparse-checkout: scripts
@@ -417,7 +417,7 @@ jobs:
         run: CI=true bash scripts/resolve-symlinks.sh workbench/${{ env.APP_NAME }}
 
       - name: Checkout scripts
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: .worlds
           sparse-checkout: scripts
@@ -514,7 +514,7 @@ jobs:
 
       - name: Comment on PR
         if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: e2e-test-results
           path: e2e-results/e2e-summary.md
